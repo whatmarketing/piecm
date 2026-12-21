@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>PieCm · Mide tu talla de pie con la cámara</title>
+  <meta name="description" content="Mide la longitud de tu pie en centímetros reales con la cámara del móvil y un folio como referencia. Te dice tu talla al instante, sin instalar apps y sin subir fotos.">
+  <meta name="theme-color" content="#0b0d0c">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="PieCm">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <!-- ───────────── Iconos (sprite) ───────────── -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8.5h2.6l1.3-2h8.2l1.3 2H20a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 20 19.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5Z"/><circle cx="12" cy="13.6" r="3.4"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-4.6 4 3.6 2.6-2.2L20 17.5"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+      <symbol id="i-flash" viewBox="0 0 24 24"><path d="M13 2 5 13.5h5.5L10 22l8-11.5h-5.5L13 2Z"/></symbol>
+      <symbol id="i-flip" viewBox="0 0 24 24"><path d="M4 9a8 8 0 0 1 13.6-3.3L20 8"/><path d="M20 4v4h-4"/><path d="M20 15a8 8 0 0 1-13.6 3.3L4 16"/><path d="M4 20v-4h4"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15"/><path d="m13 6 6 6-6 6"/></symbol>
+      <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.4l-1.9-5.6L4.5 10.9 10.1 9 12 3.5Z"/></symbol>
+      <symbol id="i-hand" viewBox="0 0 24 24"><path d="M8.5 12V5.8a1.6 1.6 0 0 1 3.2 0V11m0-1V4.6a1.6 1.6 0 0 1 3.2 0V11m0-.6V6.2a1.6 1.6 0 0 1 3.2 0v8.2a6 6 0 0 1-6 6h-1.4a5 5 0 0 1-3.9-1.9L4.2 14a1.6 1.6 0 0 1 2.4-2.1l1.9 2.2"/></symbol>
+      <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8"/><path d="M20 4v4.5h-4.5"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 0 1 12.8-5.3L20 9.5"/><path d="M20 4.5v5h-5"/><path d="M19.5 12a7.5 7.5 0 0 1-12.8 5.3L4 14.5"/><path d="M4 19.5v-5h5"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 21 19.5H3L12 4Z"/><path d="M12 10v4.5"/><circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-card" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.6"/><path d="M2.5 9.5h19"/><path d="M6 14.8h4"/></symbol>
+      <symbol id="i-shoe" viewBox="0 0 24 24"><path d="M2.8 17.6c0-1.9.8-3.5 2.3-4.8l4.2-4.2 1.6 2.3c.5.7 1.4 1.1 2.3.9.9-.2 1.5-1 1.5-1.9V7.4c2.4.6 4.3 1.9 5.5 4 .7 1.2 1 2.4 1 3.8v2.4Z"/><path d="M2.8 17.6h15.6"/><path d="M9.3 8.6 7.2 10.7"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <header class="topbar">
+      <button class="brand" type="button" data-action="home" aria-label="PieCm, volver al inicio">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28"><rect x="1" y="1" width="26" height="26" rx="8" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 19.5c-.6-2.2-.3-4.4.1-6.4.3-1.5.9-2.6 2-2.6 1 0 1.3 1 1.5 2.2.1.9.3 1.7.7 1.7.5 0 .6-1 .8-2.4.2-1.4.6-2.6 1.6-2.6 1.1 0 1.4 1.4 1.6 2.9.1 1.1.2 2 .6 2 .5 0 .7-.9 1-2 .2-.8.5-1.4 1-1.4.7 0 1 .9.9 2-.1 1.8-.7 3.5-1.9 4.7-1 .9-2.4 1.4-4 1.4-1.7 0-3-.2-4-.7-.8-.4-1.5-.8-1.9-.8Z" fill="currentColor" stroke="none"/></svg>
+        </span>
+        <span class="brand-name">Pie<em>Cm</em></span>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btnGuide" type="button">Guía de tallas</button>
+    </header>
+
+    <main>
+      <!-- ═════════════ INICIO ═════════════ -->
+      <section class="screen is-active" id="screen-home" data-screen="home" aria-labelledby="homeTitle">
+        <div class="hero">
+          <p class="eyebrow"><span class="dot"></span>Medición por cámara · sin instalar nada</p>
+          <h1 id="homeTitle">Tu talla de pie,<br><span class="hl">en centímetros reales.</span></h1>
+          <p class="lead">Pon un folio en el suelo, pisa encima y apunta con la cámara. Corregimos la perspectiva, medimos el pie y te damos la talla. Todo en tu móvil.</p>
+        </div>
+
+        <figure class="hero-art" aria-hidden="true">
+          <svg viewBox="0 0 440 320" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <!-- sombra del folio -->
+            <polygon points="129,42 309,34 330,292 100,304" fill="rgba(0,0,0,.38)"/>
+            <!-- folio A4 -->
+            <polygon points="122,32 302,24 322,282 92,294" fill="#f1eee4"/>
+            <polygon points="122,32 302,24 300,40 124,48" fill="rgba(0,0,0,.05)"/>
+            <!-- regla en el margen izquierdo -->
+            <g stroke="rgba(240,238,230,.4)" stroke-width="1.4">
+              <path d="M74,44 56,288" stroke="rgba(240,238,230,.28)"/>
+              <path d="M74,44l-7,1M72.4,64l-4,.5M70.8,84l-4,.5M69.2,104l-4,.5M67.6,124l-4,.5M66,144l-7,1M64.4,164l-4,.5M62.8,184l-4,.5M61.2,204l-4,.5M59.6,224l-4,.5M58,244l-7,1M56.4,264l-4,.5M54.8,284l-4,.5"/>
+            </g>
+            <!-- huella -->
+            <g fill="#171a16" transform="rotate(-5 205 175)">
+              <ellipse cx="214" cy="238" rx="33" ry="42"/>
+              <path d="M187,214c-8-30-20-52-28-74l84-10c5,30,6,54,5,84Z"/>
+              <ellipse cx="200" cy="124" rx="49" ry="43"/>
+              <circle cx="155" cy="72" r="15"/>
+              <circle cx="181" cy="61" r="11.5"/>
+              <circle cx="201" cy="63" r="10.5"/>
+              <circle cx="218" cy="70" r="9.5"/>
+              <circle cx="232" cy="82" r="8.5"/>
+            </g>
+            <!-- línea de medida -->
+            <g>
+              <path d="M286,62 286,280" stroke="rgba(0,0,0,.28)" stroke-width="4" stroke-linecap="round"/>
+              <path d="M286,62 286,280" stroke="#ff6b3d" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 6"/>
+              <path d="M276,62h20M276,280h20" stroke="#ff6b3d" stroke-width="2" stroke-linecap="round"/>
+              <rect x="240" y="158" width="92" height="28" rx="9" fill="#0b0d0c" stroke="#ff6b3d" stroke-width="1.5"/>
+              <text x="286" y="177" text-anchor="middle" fill="#ff8a63" font-size="14" font-weight="650" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace">26,5 cm</text>
+            </g>
+            <!-- esquinas detectadas -->
+            <g fill="#f1eee4" stroke="#ff6b3d" stroke-width="2.6">
+              <circle cx="122" cy="32" r="5.5"/>
+              <circle cx="302" cy="24" r="5.5"/>
+              <circle cx="322" cy="282" r="5.5"/>
+              <circle cx="92" cy="294" r="5.5"/>
+            </g>
+            <!-- etiquetas -->
+            <rect x="318" y="52" width="98" height="58" rx="12" fill="#151814" stroke="rgba(240,238,230,.16)"/>
+            <text x="332" y="72" fill="#8f9487" font-size="9.5" font-weight="600" letter-spacing="1.2" font-family="ui-sans-serif, system-ui, sans-serif">TALLA EU</text>
+            <text x="332" y="98" fill="#f2efe6" font-size="25" font-weight="700" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace">42</text>
+            <text x="376" y="98" fill="#8f9487" font-size="10" font-weight="600" font-family="ui-sans-serif, system-ui, sans-serif">PIE 26,5</text>
+            <text x="112" y="270" fill="#7c7f73" font-size="11" font-weight="600" letter-spacing="1" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" transform="rotate(-3 112 270)">A4 · 21 × 29,7</text>
+          </svg>
+        </figure>
+
+        <div class="preset-block">
+          <div class="field-head">
+            <span class="field-label" id="modeLabel">Referencia de tamaño</span>
+            <span class="field-note" id="modeNote">Folio de papel</span>
+          </div>
+          <div class="segmented" role="radiogroup" aria-labelledby="modeLabel" id="modeGroup">
+            <button type="button" role="radio" aria-checked="true" data-use-card="false">Folio</button>
+            <button type="button" role="radio" aria-checked="false" data-use-card="true">Tarjeta o DNI</button>
+          </div>
+        </div>
+
+        <div class="preset-block" id="paperBlock">
+          <div class="field-head">
+            <span class="field-label" id="presetLabel">Papel</span>
+            <span class="field-note" id="presetNote">Folio estándar · 21 × 29,7 cm</span>
+          </div>
+          <div class="segmented segmented-sm" role="radiogroup" aria-labelledby="presetLabel" id="presetGroup">
+            <button type="button" role="radio" aria-checked="true" data-preset="a4">A4</button>
+            <button type="button" role="radio" aria-checked="false" data-preset="carta">Carta</button>
+            <button type="button" role="radio" aria-checked="false" data-preset="a3">A3</button>
+          </div>
+        </div>
+
+        <div class="preset-block" id="placementBlock">
+          <div class="field-head">
+            <span class="field-label" id="placementLabel">Colocación del pie</span>
+            <span class="field-note" id="placementNote">Pie encima del folio</span>
+          </div>
+          <div class="segmented segmented-sm" role="radiogroup" aria-labelledby="placementLabel" id="placementGroup">
+            <button type="button" role="radio" aria-checked="true" data-beside="false">Sobre el folio</button>
+            <button type="button" role="radio" aria-checked="false" data-beside="true">Al lado del folio</button>
+          </div>
+        </div>
+
+        <div class="card-hint" id="cardHint" hidden>
+          <span class="card-hint-icon" aria-hidden="true"><svg class="icon"><use href="#i-card"/></svg></span>
+          <p><strong>Sin folio.</strong> Apoya el pie en el suelo y coloca una tarjeta o el DNI a su lado, con el lado largo paralelo al pie. Sirve también la plantilla de un zapato que ya te vaya bien. Después marcas las 4 esquinas de la tarjeta.</p>
+        </div>
+
+        <div class="cta-row">
+          <button class="btn btn-primary btn-lg" id="btnCamera" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-camera"/></svg>
+            <span>Abrir cámara</span>
+          </button>
+          <button class="btn btn-outline" id="btnUploadHome" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>
+            <span>Usar una foto</span>
+          </button>
+        </div>
+        <p class="privacy">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-lock"/></svg>
+          Las imágenes se procesan en tu dispositivo. No se sube nada a internet.
+        </p>
+
+        <button class="link-card" id="btnShoe" type="button">
+          <span class="link-card-icon" aria-hidden="true"><svg class="icon"><use href="#i-shoe"/></svg></span>
+          <span class="link-card-text">
+            <strong>¿Tienes un zapato que ya te va bien?</strong>
+            <small>Elige la talla que pone dentro y te decimos cuánto mide tu pie</small>
+          </span>
+          <svg class="icon icon-chev" aria-hidden="true"><use href="#i-arrow"/></svg>
+        </button>
+
+        <ol class="steps">
+          <li>
+            <span class="num" aria-hidden="true">1</span>
+            <div>
+              <h3>Prepara la referencia</h3>
+              <p>Folio en el suelo con el pie encima o al lado; o una tarjeta/DNI junto al pie. Descalzo o con calcetín oscuro.</p>
+            </div>
+          </li>
+          <li>
+            <span class="num" aria-hidden="true">2</span>
+            <div>
+              <h3>Apunta desde arriba</h3>
+              <p>Sujeta el móvil paralelo al suelo, a unos 80–100 cm. Que se vean las cuatro esquinas del folio.</p>
+            </div>
+          </li>
+          <li>
+            <span class="num" aria-hidden="true">3</span>
+            <div>
+              <h3>Captura y ajusta</h3>
+              <p>Afina las esquinas del folio, revisa los puntos de talón y punta, y lee tu talla.</p>
+            </div>
+          </li>
+        </ol>
+
+        <div class="tips">
+          <h3>Para que salga fino</h3>
+          <ul>
+            <li>Mide al final del día, con el pie apoyado. Si dudas, mide los dos pies y vale el más largo.</li>
+            <li>Luz uniforme y sin sombras duras sobre el folio.</li>
+            <li>Pie descalzo o calcetín oscuro: un calcetín blanco sobre folio blanco no se distingue.</li>
+            <li>Hasta unos 28 cm de pie caben en un A4; para pies mayores usa A3 o el modo «Al lado del folio».</li>
+            <li>Sin folio: una tarjeta o el DNI junto al pie da la escala; también puedes medir la plantilla de un zapato que ya te vaya bien.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ═════════════ CÁMARA ═════════════ -->
+      <section class="screen screen-camera" id="screen-camera" data-screen="camera" aria-label="Cámara">
+        <div class="camera-stage">
+          <video id="video" playsinline autoplay muted></video>
+          <div class="camera-ui" id="cameraUi">
+            <div class="camera-top">
+              <button class="icon-btn icon-btn-dark" id="btnCloseCam" type="button" aria-label="Cerrar cámara">
+                <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+              </button>
+              <p class="cam-hint" id="camHint">Coloca el folio vertical dentro de la guía</p>
+              <button class="icon-btn icon-btn-dark" id="btnTorch" type="button" aria-label="Linterna" aria-pressed="false" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-flash"/></svg>
+              </button>
+            </div>
+            <div class="guide" id="camGuide" aria-hidden="true">
+              <svg viewBox="0 0 210 297" preserveAspectRatio="none">
+                <rect x="2" y="2" width="206" height="293" rx="7" fill="none" stroke="currentColor" stroke-opacity=".55" stroke-width="2" stroke-dasharray="9 7" vector-effect="non-scaling-stroke"/>
+                <path d="M2,36V9a7,7 0 0 1 7,-7H36M174,2h27a7,7 0 0 1 7,7V36M208,261v27a7,7 0 0 1-7,7H174M36,295H9a7,7 0 0 1-7,-7V261" fill="none" stroke="#ff6b3d" stroke-width="4" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+              </svg>
+              <span class="guide-tag" id="guideTag">Folio A4</span>
+            </div>
+            <div class="camera-bottom">
+              <button class="icon-btn icon-btn-dark" id="btnFlip" type="button" aria-label="Cambiar cámara">
+                <svg class="icon" aria-hidden="true"><use href="#i-flip"/></svg>
+              </button>
+              <button class="shutter" id="btnShutter" type="button" aria-label="Capturar foto">
+                <span class="shutter-ring"></span>
+                <span class="shutter-core"></span>
+              </button>
+              <button class="icon-btn icon-btn-dark" id="btnUploadCam" type="button" aria-label="Usar una foto de la galería">
+                <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="camera-loading" id="cameraLoading">
+            <span class="spinner" aria-hidden="true"></span>
+            <p>Abriendo cámara…</p>
+          </div>
+          <div class="camera-error" id="cameraError" hidden>
+            <div class="camera-error-card">
+              <span class="err-icon" aria-hidden="true"><svg class="icon"><use href="#i-alert"/></svg></span>
+              <h2 id="camErrTitle">No se puede abrir la cámara</h2>
+              <p id="camErrText"></p>
+              <div class="camera-error-actions">
+                <button class="btn btn-primary" id="btnCamRetry" type="button">Reintentar</button>
+                <button class="btn btn-outline" id="btnUploadErr" type="button">Usar una foto</button>
+                <button class="btn btn-ghost" id="btnCamBack" type="button">Volver al inicio</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ═════════════ AJUSTAR FOLIO ═════════════ -->
+      <section class="screen" id="screen-adjust" data-screen="adjust" aria-labelledby="adjustTitle">
+        <div class="screen-head">
+          <button class="btn btn-ghost btn-back" id="btnAdjustBack" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+            <span>Volver</span>
+          </button>
+          <p class="step-tag">Paso 2 de 3</p>
+        </div>
+        <h2 class="screen-title" id="adjustTitle" tabindex="-1">Coloca las esquinas del folio</h2>
+        <p class="sub" id="adjustSub">Arrastra cada punto hasta una esquina del papel. Usa la lupa para afinar al píxel.</p>
+        <div class="banner" id="adjustBanner" hidden></div>
+        <div class="stage-wrap" id="adjustStageWrap">
+          <div class="canvas-wrap" id="adjustWrap">
+            <canvas id="adjustCanvas"></canvas>
+            <svg class="quad-svg" id="quadSvg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <polygon id="quadPoly" points=""/>
+            </svg>
+          </div>
+          <div class="loupe" id="loupe" hidden>
+            <canvas id="loupeCanvas" width="156" height="156"></canvas>
+            <span class="loupe-cross" aria-hidden="true"></span>
+          </div>
+        </div>
+        <p class="hint-line">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-info"/></svg>
+          Si la referencia no está vertical en la foto, cámbialo abajo: afecta al tamaño real.
+        </p>
+        <div class="adjust-actions">
+          <div class="orient-block">
+            <span class="field-label" id="orientLabel">Referencia en la foto</span>
+            <div class="segmented segmented-sm" role="radiogroup" aria-labelledby="orientLabel" id="orientGroup">
+              <button type="button" role="radio" aria-checked="true" data-rotate="false">Vertical</button>
+              <button type="button" role="radio" aria-checked="false" data-rotate="true">Tumbado</button>
+            </div>
+          </div>
+          <div class="row-btns">
+            <button class="btn btn-outline" id="btnRedetect" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-target"/></svg>
+              <span>Re-detectar</span>
+            </button>
+            <button class="btn btn-primary" id="btnProcess" type="button">
+              <span>Medir el pie</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ═════════════ MEDIR ═════════════ -->
+      <section class="screen" id="screen-measure" data-screen="measure" aria-labelledby="measureTitle">
+        <div class="screen-head">
+          <button class="btn btn-ghost btn-back" id="btnMeasureBack" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+            <span>Ajustar folio</span>
+          </button>
+          <p class="step-tag">Paso 3 de 3</p>
+        </div>
+        <h2 class="sr-only" id="measureTitle" tabindex="-1">Resultado de la medición</h2>
+
+        <div class="result-card" aria-live="polite">
+          <div class="result-main">
+            <p class="result-label">Longitud del pie</p>
+            <p class="result-cm"><span id="resCm">26,5</span><span class="unit">cm</span></p>
+          </div>
+          <div class="result-divider" aria-hidden="true"></div>
+          <div class="result-size">
+            <p class="result-label">Tu talla</p>
+            <p class="result-eu"><span id="resSize">42</span><span class="unit">EU</span></p>
+            <p class="result-range" id="resRange">Pie 26,1 – 26,9 cm</p>
+          </div>
+        </div>
+        <div class="result-meta">
+          <span class="pill" id="resConfidence"><span class="pill-dot"></span><span id="resConfidenceText">Detección automática</span></span>
+          <span class="pill pill-muted" id="resPreset">A4</span>
+        </div>
+        <div class="banner" id="measureBanner" hidden></div>
+
+        <div class="stage-wrap">
+          <div class="canvas-wrap" id="measureWrap">
+            <canvas id="measureCanvas"></canvas>
+            <button class="handle handle-heel" id="handleHeel" type="button" aria-label="Punto del talón. Arrastra o usa las flechas para ajustar.">
+              <span class="handle-dot"></span>
+              <span class="handle-tag">Talón</span>
+            </button>
+            <button class="handle handle-toe" id="handleToe" type="button" aria-label="Punto de la punta del pie. Arrastra o usa las flechas para ajustar.">
+              <span class="handle-dot"></span>
+              <span class="handle-tag">Punta</span>
+            </button>
+          </div>
+        </div>
+        <p class="hint-line">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-hand"/></svg>
+          Arrastra <strong>Talón</strong> y <strong>Punta</strong> si quieres corregir la detección. La regla lateral y la cuadrícula están en centímetros reales.
+        </p>
+
+        <div class="measure-actions">
+          <button class="btn btn-outline" id="btnRotatePaper" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg>
+            <span>Girar folio 90°</span>
+          </button>
+          <button class="btn btn-outline" id="btnRestart" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+            <span>Medir otro pie</span>
+          </button>
+        </div>
+
+        <div class="guide-card">
+          <div class="guide-head">
+            <h3>Guía de tallas</h3>
+            <span class="field-note" id="guideNote">EU · España</span>
+          </div>
+          <div class="guide-scroll" id="guideTable" role="region" aria-label="Tabla de tallas" tabindex="0"></div>
+        </div>
+
+        <div class="tips tips-compact">
+          <h3>Antes de comprar</h3>
+          <ul>
+            <li>Si estás entre dos tallas, elige la mayor.</li>
+            <li>La horma cambia por marca: usa la tabla de la tienda si la tienes a mano.</li>
+            <li>Mide al final del día, cuando el pie está un poco más expandido.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      PieCm · Medición orientativa (±2 mm ≈ media talla). La talla final depende de la horma de cada marca.
+    </footer>
+  </div>
+
+  <input type="file" id="fileInput" accept="image/*" hidden>
+
+  <!-- ═════════════ DIÁLOGO GUÍA ═════════════ -->
+  <dialog class="sheet" id="guideDialog" aria-labelledby="guideDialogTitle">
+    <div class="sheet-head">
+      <h2 id="guideDialogTitle">Guía de tallas</h2>
+      <button class="icon-btn" id="btnCloseGuide" type="button" aria-label="Cerrar guía">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <p class="sheet-sub">Longitud del pie en centímetros → talla EU (España).</p>
+    <div class="guide-scroll" id="guideDialogTable" role="region" aria-label="Tabla de tallas" tabindex="0"></div>
+    <p class="sheet-note">Cortes en el punto medio entre tallas. Si tu medida cae justo en un corte, prueba la talla mayor.</p>
+  </dialog>
+
+  <!-- ═════════════ DIÁLOGO ZAPATO ═════════════ -->
+  <dialog class="sheet" id="shoeDialog" aria-labelledby="shoeTitle">
+    <div class="sheet-head">
+      <h2 id="shoeTitle">Un zapato que ya te va bien</h2>
+      <button class="icon-btn" id="btnCloseShoe" type="button" aria-label="Cerrar">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <p class="sheet-sub">Mira la talla que pone dentro del zapato y elígela: esa es tu talla. Debajo tienes la longitud de pie equivalente.</p>
+    <div class="shoe-grid" id="shoeGrid" role="group" aria-label="Talla del zapato que ya te va bien"></div>
+    <div class="shoe-result" id="shoeResult" aria-live="polite">Elige una talla para ver cuánto mide tu pie.</div>
+    <p class="sheet-note">Una foto del zapato sin una referencia de tamaño no permite medir centímetros: la talla impresa en el zapato sí es un dato fiable. Si quieres medir, pon la plantilla del zapato junto a una tarjeta en el modo «Tarjeta o DNI».</p>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

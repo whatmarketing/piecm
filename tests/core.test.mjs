@@ -1,0 +1,341 @@
+// Test sintético del núcleo (sin navegador): escena proyectada con cámara pinhole real
+// → detección del folio → ortofoto → medición del pie → talla.
+// Ejecutar: bun tests/core.test.mjs
+import {
+  detectQuadFromPixels, refineQuad, computeCalibration, rectify, measureFoot,
+  defaultMarkers, distanceCm, PAPER_PRESETS, CARD_REF, defaultQuadFor,
+} from '../js/vision.js';
+import { homography, applyH, dist } from '../js/geometry.js';
+import { sizeForLength, formatCm, guideRanges, SIZE_GUIDE } from '../js/sizes.js';
+
+const PAPER = PAPER_PRESETS.a4;
+
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/**
+ * Proyecta las 4 esquinas del folio (u,v en mm: (0,0),(W,0),(W,H),(0,H)) con una cámara
+ * pinhole situada a `height` mm sobre el suelo, inclinada `tilt`° respecto a la vertical,
+ * con giro `yaw`° del folio y `roll`° de la cámara.
+ */
+function projectPaper({ imgW = 1200, imgH = 900, paper = PAPER, height = 900, tilt = 12, yaw = 4, roll = 0, f = 1000, lookAt = null }) {
+  const t = (tilt * Math.PI) / 180, y = (yaw * Math.PI) / 180, r = (roll * Math.PI) / 180;
+  const ct = Math.cos(t), st = Math.sin(t), cy = Math.cos(y), sy = Math.sin(y), cr = Math.cos(r), sr = Math.sin(r);
+  const W0 = paper.widthMm, H0 = paper.heightMm;
+  const lx = lookAt ? lookAt[0] : W0 / 2;
+  const ly = lookAt ? lookAt[1] : H0 / 2;
+  const C = [lx, ly - height * Math.tan(t), height];
+  const project = (u, v) => {
+    const x = u * cy - v * sy;
+    const w = u * sy + v * cy;
+    const dx = x - C[0], dy = w - C[1], dz = -C[2];
+    const Xc = dx;
+    const Yc = dy * ct + dz * st;
+    const Zc = dy * st - dz * ct;
+    const Xr = Xc * cr - Yc * sr;
+    const Yr = Xc * sr + Yc * cr;
+    return [imgW / 2 + (f * Xr) / Zc, imgH / 2 - (f * Yr) / Zc];
+  };
+  const W = paper.widthMm, H = paper.heightMm;
+  return [project(0, 0), project(W, 0), project(W, H), project(0, H)];
+}
+
+/** Escena procedural: suelo, folio (con su sombreado) y silueta de pie de longitud `footMm`. */
+function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm = 264, footAngleDeg = 6, shadow = true, seed = 7, footOffset = [0, 0] }) {
+  const data = new Uint8ClampedArray(imgW * imgH * 4);
+  const rand = rng(seed);
+  const W = paper.widthMm, H = paper.heightMm;
+  const rectPts = [[0, 0], [W, 0], [W, H], [0, H]];
+  const Hmm = homography(corners, rectPts);
+
+  const ang = (footAngleDeg * Math.PI) / 180;
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  const cxFoot = W / 2 + footOffset[0];
+  const cyFoot = H / 2 + footOffset[1];
+  const inFoot = (x, y) => {
+    // eje del pie: de talón (s=0, abajo) a punta (s=L, arriba), girado `ang` respecto a la vertical
+    const dx = x - cxFoot, dy = y - cyFoot;
+    const s = dx * sa - dy * ca + footMm / 2;
+    const t = dx * ca + dy * sa;
+    if (s < 0 || s > footMm) return false;
+    const rCap = 34;
+    let cap = 1;
+    if (s < rCap) cap = Math.sqrt(Math.max(0, 1 - ((rCap - s) / rCap) ** 2));
+    else if (s > footMm - 26) cap = Math.sqrt(Math.max(0, 1 - ((s - (footMm - 26)) / 26) ** 2));
+    const width = 60 + 38 * Math.exp(-((((s / footMm) - 0.74) / 0.105) ** 2));
+    return Math.abs(t) <= (width / 2) * cap;
+  };
+  const inFootShadow = (x, y) => shadow && inFoot(x + 4, y - 4) && !inFoot(x, y);
+
+  for (let py = 0; py < imgH; py++) {
+    for (let px = 0; px < imgW; px++) {
+      const o = (py * imgW + px) * 4;
+      const n = rand() * 14 - 7;
+      const vig = 1 - 0.22 * Math.hypot((px - imgW / 2) / imgW, (py - imgH / 2) / imgH);
+      let r = (128 + n + 10 * Math.sin(py / 90)) * vig;
+      let g = (108 + n + 8 * Math.sin(px / 130)) * vig;
+      let b = (86 + n) * vig;
+      const [mmx, mmy] = applyH(Hmm, px + 0.5, py + 0.5);
+      if (mmx >= 0 && mmx <= W && mmy >= 0 && mmy <= H) {
+        const shade = 0.86 + 0.14 * Math.min(1, mmy / H);
+        r = 242 * shade; g = 240 * shade; b = 234 * shade;
+        if (Math.min(mmx, W - mmx, mmy, H - mmy) < 0.8) { r *= 0.9; g *= 0.9; b *= 0.9; }
+      }
+      // El pie puede estar sobre la referencia o en el suelo, a su lado.
+      if (inFootShadow(mmx, mmy)) { r *= 0.72; g *= 0.72; b *= 0.74; }
+      if (inFoot(mmx, mmy)) {
+        const sh = 0.9 + 0.1 * Math.cos((mmx - cxFoot) / 30);
+        r = 221 * sh; g = 170 * sh; b = 138 * sh;
+      }
+      data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
+    }
+  }
+  return { data, width: imgW, height: imgH };
+}
+
+/** Reduce como el canvas (media de caja 3×3) a ~320 px de lado mayor. */
+function downscale(img, maxSide = 320) {
+  const k = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const w = Math.max(32, Math.round(img.width * k));
+  const h = Math.max(32, Math.round(img.height * k));
+  const out = new Uint8ClampedArray(w * h * 4);
+  const sx = img.width / w, sy = img.height / h;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, cnt = 0;
+      for (let j = -1; j <= 1; j++) {
+        for (let i = -1; i <= 1; i++) {
+          const ix = Math.min(img.width - 1, Math.max(0, Math.round((x + 0.5 + i * 0.33) * sx - 0.5)));
+          const iy = Math.min(img.height - 1, Math.max(0, Math.round((y + 0.5 + j * 0.33) * sy - 0.5)));
+          const o = (iy * img.width + ix) * 4;
+          r += img.data[o]; g += img.data[o + 1]; b += img.data[o + 2]; cnt++;
+        }
+      }
+      const o = (y * w + x) * 4;
+      out[o] = r / cnt; out[o + 1] = g / cnt; out[o + 2] = b / cnt; out[o + 3] = 255;
+    }
+  }
+  return { data: out, width: w, height: h };
+}
+
+function runPipeline(img, paper = PAPER, opts = {}) {
+  const small = downscale(img, 320);
+  const det = detectQuadFromPixels(small.data, small.width, small.height);
+  if (!det.found) throw new Error('No se detectó el folio');
+  const sxk = img.width / small.width, syk = img.height / small.height;
+  let corners = det.corners.map(([x, y]) => [(x + 0.5) * sxk - 0.5, (y + 0.5) * syk - 0.5]);
+  let refined = false;
+  if (opts.refine !== false) {
+    const r = refineQuad(img, corners, det.thr, Math.max(14, 7 * Math.max(sxk, syk)));
+    if (r) { corners = r; refined = true; }
+  }
+  const cal = computeCalibration(corners, paper, opts);
+  const rect = rectify(img, cal);
+  const m = measureFoot(rect, cal);
+  return { corners, refined, cal, rect, measure: m };
+}
+
+let failures = 0;
+function check(name, cond, detail = '') {
+  if (cond) console.log(`  ok   ${name}${detail ? ' — ' + detail : ''}`);
+  else { failures++; console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`); }
+}
+
+function cornerError(detected, corners) {
+  // empareja cada esquina detectada con la proyectada más cercana
+  return corners.map((c) => Math.min(...detected.map((d) => dist(c, d))));
+}
+
+// ── Escenario 1: A4, cámara casi cenital (12°), pie 26,4 cm, sombra ──
+{
+  console.log('Escenario 1: A4, inclinación 12°, pie 26,4 cm, leve sombra');
+  const corners = projectPaper({ height: 850, tilt: 12, yaw: 4 });
+  const img = renderScene({ corners, footMm: 264 });
+  const { corners: det, refined, measure } = runPipeline(img);
+  const errs = cornerError(det, corners);
+  check('esquinas refinadas a subpíxel', refined && errs.every((e) => e < 1), `error px: ${errs.map((e) => e.toFixed(2)).join(', ')}`);
+  check('mide el pie', measure.ok, `ok=${measure.ok}`);
+  if (measure.ok) {
+    check('longitud 26,4 ± 0,15 cm', Math.abs(measure.lengthCm - 26.4) < 0.15, `${measure.lengthCm.toFixed(2)} cm`);
+    check('confianza alta', measure.confidence === 'alta', `${measure.confidence}, área ${measure.areaCm2.toFixed(0)} cm², aspecto ${measure.aspect.toFixed(2)}`);
+    check('no toca el borde', !measure.touchingEdge);
+    // En esta escena los dedos quedan hacia el borde cercano de la foto, que la ortofoto
+    // normaliza abajo; la punta debe caer en el extremo ancho (antepié).
+    const toeMm = (measure.toe.y - 80) / 4, heelMm = (measure.heel.y - 80) / 4;
+    check('marcadores en los extremos reales', Math.abs(toeMm - 280) < 4 && Math.abs(heelMm - 17) < 4, `punta ${toeMm.toFixed(1)} mm, talón ${heelMm.toFixed(1)} mm`);
+  }
+  const row = sizeForLength(measure.lengthCm);
+  check('talla EU 42 para 26,4 cm', row.size === 42, `talla ${row.size}, rango ${formatCm(row.min)}–${formatCm(row.max)}`);
+}
+
+// ── Escenario 2: folio tumbado (yaw ≈ 90°), cámara cenital 10° ──
+{
+  console.log('Escenario 2: A4 con el lado largo en horizontal (yaw 90°), pie 25,2 cm');
+  const corners = projectPaper({ height: 850, tilt: 10, yaw: 93, roll: 0 });
+  const img = renderScene({ corners, footMm: 252, footAngleDeg: -4, seed: 11 });
+  const { measure, cal } = runPipeline(img);
+  check('ortofoto en vertical', cal.outH > cal.outW && cal.rotated === true, `${cal.outW}×${cal.outH}, rotated=${cal.rotated}`);
+  check('mide el pie', measure.ok, `ok=${measure.ok}`);
+  if (measure.ok) {
+    check('longitud 25,2 ± 0,2 cm', Math.abs(measure.lengthCm - 25.2) < 0.2, `${measure.lengthCm.toFixed(2)} cm`);
+    check('talla 40', sizeForLength(measure.lengthCm).size === 40, `talla ${sizeForLength(measure.lengthCm).size}`);
+  }
+}
+
+// ── Escenario 3: inclinación fuerte (50°) → la orientación automática falla y se fuerza ──
+{
+  console.log('Escenario 3: A4, inclinación fuerte 50°, pie 27,8 cm girado 14° (orientación forzada vertical)');
+  const corners = projectPaper({ height: 520, tilt: 50, yaw: 6, f: 950 });
+  const img = renderScene({ corners, footMm: 278, footAngleDeg: 14, shadow: true, seed: 23 });
+  const auto = runPipeline(img);
+  check('la inclinación fuerte confunde la orientación automática', auto.cal.rotated === true);
+  const { measure } = runPipeline(img, PAPER, { rotate: false });
+  check('mide el pie', measure.ok, `ok=${measure.ok}`);
+  if (measure.ok) {
+    check('longitud 27,8 ± 0,2 cm', Math.abs(measure.lengthCm - 27.8) < 0.2, `${measure.lengthCm.toFixed(2)} cm`);
+    check('talla 44', sizeForLength(measure.lengthCm).size === 44, `talla ${sizeForLength(measure.lengthCm).size}`);
+  }
+}
+
+// ── Escenario 4: A3, pie 30,5 cm ──
+{
+  console.log('Escenario 4: A3, inclinación 14°, pie 30,5 cm');
+  const corners = projectPaper({ paper: PAPER_PRESETS.a3, height: 1300, tilt: 14, yaw: -10, f: 950 });
+  const img = renderScene({ corners, paper: PAPER_PRESETS.a3, footMm: 305, footAngleDeg: -8, seed: 5 });
+  const { measure, cal } = runPipeline(img, PAPER_PRESETS.a3);
+  check('orto A3 a 3 px/mm', cal.S === 3, `S=${cal.S}, ${cal.outW}×${cal.outH}`);
+  check('mide el pie', measure.ok, `ok=${measure.ok}`);
+  if (measure.ok) {
+    check('longitud 30,5 ± 0,2 cm', Math.abs(measure.lengthCm - 30.5) < 0.2, `${measure.lengthCm.toFixed(2)} cm`);
+    check('talla 48', sizeForLength(measure.lengthCm).size === 48, `talla ${sizeForLength(measure.lengthCm).size}`);
+  }
+}
+
+// ── Escenario 5: pie que sobresale del folio (A4, 30,2 cm) → marca borde y no revienta ──
+{
+  console.log('Escenario 5: pie 30,2 cm en A4 (sobresale)');
+  const corners = projectPaper({ height: 850, tilt: 10, yaw: 2 });
+  const img = renderScene({ corners, footMm: 302, seed: 17 });
+  const { measure } = runPipeline(img);
+  check('detecta que toca el borde', measure.ok && measure.touchingEdge === true, `ok=${measure.ok}, touching=${measure.touchingEdge}, largo=${measure.ok ? measure.lengthCm.toFixed(1) : '-'}`);
+  check('confianza no alta', !measure.ok || measure.confidence !== 'alta');
+}
+
+// ── Escenario 6: sin folio (fondo uniforme) → no inventa detección ──
+{
+  console.log('Escenario 6: escena sin folio');
+  const W = 640, H = 480;
+  const data = new Uint8ClampedArray(W * H * 4);
+  const rand = rng(3);
+  for (let i = 0; i < W * H; i++) {
+    const v = 95 + rand() * 14;
+    data[i * 4] = v; data[i * 4 + 1] = v * 0.9; data[i * 4 + 2] = v * 0.8; data[i * 4 + 3] = 255;
+  }
+  check('no detecta folio inexistente', !detectQuadFromPixels(data, W, H).found);
+}
+
+// ── Escenario 7: sin folio — tarjeta/DNI junto al pie, ortofoto ampliada ──
+{
+  console.log('Escenario 7: tarjeta/DNI (54 × 85,6 mm) con el pie al lado, 26,6 cm');
+  const card = CARD_REF;
+  const gapMm = 14;
+  const footLen = 266;
+  const footCx = card.widthMm + gapMm + 50; // centro del pie a la derecha de la tarjeta
+  const footCy = card.heightMm / 2;
+  const off = [footCx - card.widthMm / 2, 0];
+  const corners = projectPaper({ paper: card, height: 680, tilt: 8, yaw: 3, f: 1000, lookAt: [95, 43] });
+  const img = renderScene({ corners, paper: card, footMm: footLen, footAngleDeg: 7, seed: 31, footOffset: off });
+  const small = downscale(img, 320);
+  const det = detectQuadFromPixels(small.data, small.width, small.height, { expectAspect: card.heightMm / card.widthMm });
+  check('detecta la tarjeta (no el pie)', det.found);
+  const sxk = img.width / small.width, syk = img.height / small.height;
+  let cs = det.corners.map(([x, y]) => [(x + 0.5) * sxk - 0.5, (y + 0.5) * syk - 0.5]);
+  const ref = refineQuad(img, cs, det.thr, Math.max(14, 7 * Math.max(sxk, syk)));
+  if (ref) cs = ref;
+  const errs = cornerError(cs, corners);
+  check('esquinas de la tarjeta', errs.every((e) => e < 1.5), `error px: ${errs.map((e) => e.toFixed(2)).join(', ')}`);
+  const cal = computeCalibration(cs, card, { mode: 'card' });
+  check('calibración tarjeta', cal.mode === 'card' && cal.S === 4 && !cal.rotated, `S=${cal.S}, ${cal.outW}×${cal.outH}`);
+  const rect = rectify(img, cal);
+  // La ortofoto se ancla a la esquina superior izquierda de la tarjeta tal como se ve en la foto:
+  // el eje Y de la vista crece desde el borde lejano (y = H) hacia el cercano (y = 0).
+  const mmToPx = (x, y) => ({ x: (x - cal.vx0) * cal.S, y: ((card.heightMm - y) - cal.vy0) * cal.S });
+  const ang = (7 * Math.PI) / 180;
+  const heel = mmToPx(footCx - Math.sin(ang) * footLen / 2, footCy + Math.cos(ang) * footLen / 2);
+  const toe = mmToPx(footCx + Math.sin(ang) * footLen / 2, footCy - Math.cos(ang) * footLen / 2);
+  // Para el color se muestrea 6 mm hacia dentro (la punta exacta es un punto y se mezcla con el fondo).
+  const inside = (sign) => mmToPx(footCx + sign * Math.sin(ang) * (footLen / 2 - 6), footCy - sign * Math.cos(ang) * (footLen / 2 - 6));
+  const px = (p) => { const o = (Math.round(p.y) * cal.outW + Math.round(p.x)) * 4; return [rect.data[o], rect.data[o + 1], rect.data[o + 2]]; };
+  const skin = [px(inside(-1)), px(inside(1))].every(([r, g, b]) => r > 170 && g > 120 && g < 200 && r - g > 30);
+  check('talón y punta reales en la ortofoto (piel)', skin, `heel=${px(inside(-1))}, toe=${px(inside(1))}`);
+  const cardC = mmToPx(card.widthMm / 2, card.heightMm / 2);
+  check('tarjeta en su sitio (color claro)', px(cardC)[0] >= 220, `color=${px(cardC)}`);
+  check('escala correcta: 26,6 cm entre talón y punta', Math.abs(distanceCm(heel, toe, cal.S) - 26.6) < 0.05, `${distanceCm(heel, toe, cal.S).toFixed(2)} cm`);
+  check('measureFoot no segmenta en modo tarjeta', measureFoot(rect, cal).ok === false);
+  const dm = defaultMarkers(cal);
+  check('marcadores manuales dentro de la vista', dm.heel.y < cal.outH && dm.toe.y > 0 && Math.abs(distanceCm(dm.heel, dm.toe, cal.S) - 24) < 0.01);
+  const dq = defaultQuadFor(card, 1200, 900);
+  check('cuadrilátero inicial con proporción de tarjeta', Math.abs((dq[2][1] - dq[1][1]) / (dq[1][0] - dq[0][0]) - card.heightMm / card.widthMm) < 0.01);
+
+  // La búsqueda de tarjeta no debe confundir un folio A4 con una tarjeta.
+  const a4img = renderScene({ corners: projectPaper({ height: 760, tilt: 12, yaw: 4 }), footMm: 265 });
+  const a4small = downscale(a4img, 320);
+  const asCard = detectQuadFromPixels(a4small.data, a4small.width, a4small.height, { expectAspect: card.heightMm / card.widthMm });
+  check('un folio A4 no se detecta como tarjeta', asCard.found === false);
+}
+
+// ── Escenario 8: folio con el pie al lado (sin pisar el papel), 27,0 cm ──
+{
+  console.log('Escenario 8: A4 con el pie al lado (ortofoto ampliada), 27,0 cm');
+  const footLen = 270;
+  const footCx = 210 + 12 + 50; // a la derecha del folio
+  const footCy = 297 / 2;
+  const corners = projectPaper({ height: 900, tilt: 10, yaw: 5, lookAt: [150, 148.5] });
+  const img = renderScene({ corners, footMm: footLen, footAngleDeg: -5, seed: 41, footOffset: [footCx - 105, 0] });
+  const cal = computeCalibration(corners, PAPER, { mode: 'beside', rotate: false });
+  check('orto ampliada', cal.mode === 'beside' && cal.S === 3, `S=${cal.S}, ${cal.outW}×${cal.outH}`);
+  const rect = rectify(img, cal);
+  const mmToPx = (x, y) => ({ x: (x - cal.vx0) * cal.S, y: ((PAPER.heightMm - y) - cal.vy0) * cal.S });
+  const ang = (-5 * Math.PI) / 180;
+  const heel = mmToPx(footCx - Math.sin(ang) * footLen / 2, footCy + Math.cos(ang) * footLen / 2);
+  const toe = mmToPx(footCx + Math.sin(ang) * footLen / 2, footCy - Math.cos(ang) * footLen / 2);
+  const inside = (sign) => mmToPx(footCx + sign * Math.sin(ang) * (footLen / 2 - 6), footCy - sign * Math.cos(ang) * (footLen / 2 - 6));
+  const px = (p) => { const o = (Math.round(p.y) * cal.outW + Math.round(p.x)) * 4; return [rect.data[o], rect.data[o + 1], rect.data[o + 2]]; };
+  const ok = [px(inside(-1)), px(inside(1))].every(([r, g, b]) => r > 170 && g > 120 && g < 200 && r - g > 30);
+  check('pie visible junto al folio', ok, `heel=${px(inside(-1))}, toe=${px(inside(1))}`);
+  check('escala correcta: 27,0 cm', Math.abs(distanceCm(heel, toe, cal.S) - 27.0) < 0.05, `${distanceCm(heel, toe, cal.S).toFixed(2)} cm`);
+  check('folio dentro de la vista', px(mmToPx(105, 148.5))[0] > 200, `center=${px(mmToPx(105, 148.5))}`);
+  check('measureFoot no segmenta en modo al lado', measureFoot(rect, cal).ok === false);
+}
+
+// ── Marcadores manuales por defecto: 24 cm entre talón y punta ──
+{
+  console.log('Marcadores manuales');
+  const cal = computeCalibration([[300, 118], [880, 130], [956, 792], [236, 804]], PAPER);
+  const m = defaultMarkers(cal);
+  check('separación 24 cm', Math.abs(distanceCm(m.heel, m.toe, cal.S) - 24) < 0.01, `${distanceCm(m.heel, m.toe, cal.S).toFixed(2)} cm`);
+  check('dentro del lienzo', [m.heel, m.toe].every((p) => p.x >= 0 && p.x <= cal.outW && p.y >= 0 && p.y <= cal.outH));
+}
+
+// ── Guía de tallas ──
+{
+  console.log('Guía de tallas');
+  const ranges = guideRanges(SIZE_GUIDE);
+  let contiguous = true;
+  for (let i = 1; i < ranges.length; i++) {
+    if (Math.abs(ranges[i].min - ranges[i - 1].max) > 1e-9) contiguous = false;
+  }
+  check('rangos contiguos', contiguous);
+  check('26,5 → 42', sizeForLength(26.5).size === 42);
+  check('27,1 → 43', sizeForLength(27.1).size === 43);
+  check('22,0 → 35', sizeForLength(22.0).size === 35);
+  check('31,8 → 50', sizeForLength(31.8).size === 50);
+}
+
+console.log(failures ? `\n${failures} comprobación(es) fallida(s)` : '\nTodo correcto');
+process.exit(failures ? 1 : 0);

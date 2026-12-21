@@ -1,0 +1,1088 @@
+// PieCm — controlador de la interfaz: cámara, ajuste de esquinas, medición y guía de tallas.
+import {
+  PAPER_PRESETS, CARD_REF, detectPaperQuad, defaultQuadFor, computeCalibration, rectify, measureFoot,
+  defaultMarkers, distanceCm,
+} from './vision.js';
+import { orderQuad, isConvexQuad, polygonArea, dist } from './geometry.js';
+import { SIZE_GUIDE, guideRanges, sizeForLength, formatCm, formatRange } from './sizes.js';
+
+const $ = (id) => document.getElementById(id);
+const MAX_SIDE = 2400;
+
+const els = {
+  body: document.body,
+  modeGroup: $('modeGroup'), modeNote: $('modeNote'), paperBlock: $('paperBlock'),
+  placementBlock: $('placementBlock'), placementGroup: $('placementGroup'), placementNote: $('placementNote'),
+  cardHint: $('cardHint'), presetGroup: $('presetGroup'), presetNote: $('presetNote'),
+  btnCamera: $('btnCamera'), btnUploadHome: $('btnUploadHome'), btnGuide: $('btnGuide'),
+  btnShoe: $('btnShoe'), shoeDialog: $('shoeDialog'), shoeGrid: $('shoeGrid'), shoeResult: $('shoeResult'), btnCloseShoe: $('btnCloseShoe'),
+  video: $('video'), cameraUi: $('cameraUi'), camHint: $('camHint'), btnCloseCam: $('btnCloseCam'),
+  btnTorch: $('btnTorch'), guideTag: $('guideTag'), camGuide: $('camGuide'), btnFlip: $('btnFlip'), btnShutter: $('btnShutter'),
+  btnUploadCam: $('btnUploadCam'), cameraLoading: $('cameraLoading'), cameraError: $('cameraError'),
+  camErrTitle: $('camErrTitle'), camErrText: $('camErrText'), btnCamRetry: $('btnCamRetry'),
+  btnUploadErr: $('btnUploadErr'), btnCamBack: $('btnCamBack'),
+  btnAdjustBack: $('btnAdjustBack'), adjustTitle: $('adjustTitle'), adjustSub: $('adjustSub'), adjustBanner: $('adjustBanner'),
+  adjustStageWrap: $('adjustStageWrap'), adjustWrap: $('adjustWrap'), adjustCanvas: $('adjustCanvas'),
+  quadPoly: $('quadPoly'), loupe: $('loupe'), loupeCanvas: $('loupeCanvas'), orientGroup: $('orientGroup'),
+  btnRedetect: $('btnRedetect'), btnProcess: $('btnProcess'),
+  btnMeasureBack: $('btnMeasureBack'), measureTitle: $('measureTitle'), resCm: $('resCm'),
+  resSize: $('resSize'), resRange: $('resRange'), resConfidence: $('resConfidence'),
+  resConfidenceText: $('resConfidenceText'), resPreset: $('resPreset'), measureBanner: $('measureBanner'),
+  measureWrap: $('measureWrap'), measureCanvas: $('measureCanvas'),
+  handleHeel: $('handleHeel'), handleToe: $('handleToe'),
+  btnRotatePaper: $('btnRotatePaper'), btnRestart: $('btnRestart'),
+  guideTable: $('guideTable'), guideNote: $('guideNote'),
+  fileInput: $('fileInput'), toast: $('toast'), guideDialog: $('guideDialog'),
+  btnCloseGuide: $('btnCloseGuide'), guideDialogTable: $('guideDialogTable'),
+};
+
+const state = {
+  screen: 'home',
+  presetId: 'a4',        // papel: 'a4' | 'carta' | 'a3'
+  useCard: false,        // true = referencia tarjeta/DNI (sin folio)
+  beside: false,         // true = pie en el suelo, al lado del folio
+  guide: SIZE_GUIDE,
+  shoeSize: null,
+  source: null,          // { canvas, data, w, h }
+  corners: null,         // 4 puntos [x, y] en px de la imagen original
+  detectFound: false,
+  rotateExplicit: null,  // null = automático; true = folio tumbado; false = vertical
+  cal: null,
+  rect: null,
+  baseCanvas: null,      // ortofoto + regla cacheada
+  measure: null,         // resultado de measureFoot
+  markers: null,         // { heel:{x,y}, toe:{x,y} } en px de la ortofoto
+  manual: false,
+  cam: { stream: null, facing: 'environment', torchOn: false, torchAvailable: false, starting: false },
+  drag: null,
+  dragMarker: null,
+};
+
+let cornerEls = [];
+let toastTimer = 0;
+
+// ───────────────────────────── Utilidades ─────────────────────────────
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const nextPaint = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+
+/** Referencia métrica activa: un papel o una tarjeta/DNI. */
+function reference() {
+  return state.useCard ? CARD_REF : (PAPER_PRESETS[state.presetId] || PAPER_PRESETS.a4);
+}
+
+/** Modo de ortofoto: 'on' (pie sobre folio), 'beside' (pie al lado del folio) o 'card' (tarjeta). */
+function placementMode() {
+  return state.useCard ? 'card' : state.beside ? 'beside' : 'on';
+}
+
+function referenceLabel() {
+  if (state.useCard) return 'Tarjeta / DNI';
+  return state.beside ? `Papel ${reference().name} · al lado` : `Papel ${reference().name}`;
+}
+
+function loadStoredPrefs() {
+  try {
+    const p = localStorage.getItem('piecm.preset');
+    if (p && PAPER_PRESETS[p]) state.presetId = p;
+    state.useCard = localStorage.getItem('piecm.useCard') === '1';
+    state.beside = localStorage.getItem('piecm.beside') === '1';
+  } catch { /* almacenamiento no disponible */ }
+}
+function storePrefs() {
+  try {
+    localStorage.setItem('piecm.preset', state.presetId);
+    localStorage.setItem('piecm.useCard', state.useCard ? '1' : '0');
+    localStorage.setItem('piecm.beside', state.beside ? '1' : '0');
+  } catch { /* ignora */ }
+}
+
+function toast(message) {
+  const el = els.toast;
+  el.textContent = message;
+  el.hidden = false;
+  requestAnimationFrame(() => el.classList.add('is-on'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('is-on');
+    setTimeout(() => { if (!el.classList.contains('is-on')) el.hidden = true; }, 220);
+  }, 2600);
+}
+
+function showBanner(el, html, tone = 'warn') {
+  if (!html) { el.hidden = true; el.innerHTML = ''; return; }
+  el.innerHTML = html;
+  el.classList.toggle('is-info', tone === 'info');
+  el.hidden = false;
+}
+
+/** Sincroniza textos y controles dependientes de la referencia activa (inicio y cámara). */
+function syncReferenceUI() {
+  const ref = reference();
+  syncPressed(els.modeGroup, 'data-use-card', state.useCard);
+  syncPressed(els.presetGroup, 'data-preset', state.presetId);
+  syncPressed(els.placementGroup, 'data-beside', state.beside);
+  els.paperBlock.hidden = state.useCard;
+  els.placementBlock.hidden = state.useCard;
+  els.cardHint.hidden = !state.useCard;
+  els.presetNote.textContent = (PAPER_PRESETS[state.presetId] || PAPER_PRESETS.a4).note;
+  els.modeNote.textContent = state.useCard ? 'Sin folio · tarjeta 54 × 85,6 mm' : (state.beside ? 'Folio con el pie al lado' : 'Folio de papel');
+  els.placementNote.textContent = state.beside ? 'Pie en el suelo, junto al folio' : 'Pie encima del folio';
+  els.guideTag.textContent = state.useCard ? 'Tarjeta o DNI' : `Folio ${ref.name}`;
+  els.camGuide.classList.toggle('guide--small', state.useCard);
+  els.camGuide.style.aspectRatio = `${ref.widthMm} / ${ref.heightMm}`;
+  els.camHint.textContent = state.useCard
+    ? 'Coloca la tarjeta en la guía y el pie a su lado, sin cortarlo'
+    : `Coloca el folio ${ref.name} vertical dentro de la guía`;
+}
+
+function syncPressed(group, attr, value) {
+  group.querySelectorAll(`[${attr}]`).forEach((btn) => {
+    btn.setAttribute('aria-checked', String(btn.getAttribute(attr) === String(value)));
+  });
+}
+
+/** Navegación con flechas dentro de un grupo de botones tipo radio. */
+function bindRadioArrows(group) {
+  group.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    const btns = [...group.querySelectorAll('[role="radio"]')];
+    const i = btns.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    const next = btns[(i + (e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1) + btns.length) % btns.length];
+    next.focus();
+    next.click();
+  });
+}
+
+// ───────────────────────────── Navegación ─────────────────────────────
+
+function showScreen(name, { push = true, replace = false } = {}) {
+  const prev = state.screen;
+  const prevEl = document.querySelector(`.screen[data-screen="${prev}"]`);
+  if (name === prev && prevEl?.classList.contains('is-active')) return;
+
+  if (prev === 'camera' && name !== 'camera') stopCamera();
+
+  if (push && name !== prev) {
+    try {
+      if (replace) history.replaceState({ screen: name }, '');
+      else history.pushState({ screen: name }, '');
+    } catch { /* historial no disponible */ }
+  }
+
+  state.screen = name;
+  document.querySelectorAll('.screen').forEach((s) => {
+    s.classList.toggle('is-active', s.dataset.screen === name);
+  });
+  els.body.classList.toggle('is-camera', name === 'camera');
+  window.scrollTo(0, 0);
+
+  if (name === 'adjust') els.adjustTitle.focus({ preventScroll: true });
+  if (name === 'measure') {
+    els.measureTitle.focus({ preventScroll: true });
+    scrollGuideToActive();
+  }
+  if (name === 'camera') ensureCameraStream();
+}
+
+function goHome({ replace = false } = {}) {
+  showScreen('home', { replace: replace || state.screen === 'camera' });
+}
+
+// ───────────────────────────── Guía de tallas ─────────────────────────────
+
+function buildGuideTable(container, activeSize = null) {
+  const table = document.createElement('table');
+  table.className = 'guide-table';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  const th1 = document.createElement('th');
+  th1.scope = 'col'; th1.textContent = 'Talla EU';
+  const th2 = document.createElement('th');
+  th2.scope = 'col'; th2.textContent = 'Longitud del pie';
+  hr.append(th1, th2); thead.append(hr);
+  const tbody = document.createElement('tbody');
+  for (const r of guideRanges(state.guide)) {
+    const tr = document.createElement('tr');
+    tr.dataset.size = String(r.size);
+    if (activeSize === r.size) tr.className = 'is-active';
+    const a = document.createElement('td');
+    a.textContent = String(r.size);
+    const b = document.createElement('td');
+    b.textContent = `${formatRange(r)} cm`;
+    tr.append(a, b); tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  container.replaceChildren(table);
+}
+
+function highlightGuideRow(size, { scroll = false } = {}) {
+  els.guideTable.querySelectorAll('tr[data-size]').forEach((tr) => {
+    tr.classList.toggle('is-active', Number(tr.dataset.size) === size);
+  });
+  if (scroll) scrollGuideToActive();
+}
+
+/** Desplaza solo el contenedor de la tabla (nunca la página) para dejar visible la fila activa. */
+function scrollGuideToActive() {
+  const sc = els.guideTable;
+  const row = sc.querySelector('tr.is-active');
+  if (!row) return;
+  const sr = sc.getBoundingClientRect();
+  const rr = row.getBoundingClientRect();
+  if (!sr.height) return; // pantalla aún oculta
+  const head = sc.querySelector('thead')?.getBoundingClientRect().height || 0;
+  if (rr.top < sr.top + head) sc.scrollTop -= sr.top + head - rr.top + 4;
+  else if (rr.bottom > sr.bottom) sc.scrollTop += rr.bottom - sr.bottom + 4;
+}
+
+function openGuideDialog() {
+  const active = state.cal && state.screen === 'measure'
+    ? sizeForLength(distanceCm(state.markers.heel, state.markers.toe, state.cal.S), state.guide).size
+    : null;
+  buildGuideTable(els.guideDialogTable, active);
+  if (typeof els.guideDialog.showModal === 'function') els.guideDialog.showModal();
+  else els.guideDialog.setAttribute('open', '');
+}
+
+// Zapato que ya va bien: la etiqueta de talla del zapato → longitud de pie equivalente.
+function buildShoeGrid() {
+  els.shoeGrid.replaceChildren(...guideRanges(state.guide).map((r) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.size = String(r.size);
+    b.textContent = String(r.size);
+    b.setAttribute('aria-pressed', 'false');
+    b.setAttribute('aria-label', `Talla ${r.size}`);
+    return b;
+  }));
+}
+
+function selectShoeSize(size) {
+  const row = guideRanges(state.guide).find((r) => r.size === size);
+  if (!row) return;
+  state.shoeSize = size;
+  els.shoeGrid.querySelectorAll('button').forEach((b) => {
+    b.setAttribute('aria-pressed', String(Number(b.dataset.size) === size));
+  });
+  els.shoeResult.innerHTML = `<strong>Talla ${row.size}</strong> → pie de <strong>${formatRange(row)} cm</strong> (≈ ${formatCm(row.cm)} cm). Tu talla es ${row.size}.`;
+}
+
+function openShoeDialog() {
+  state.shoeSize = null;
+  buildShoeGrid();
+  els.shoeResult.textContent = 'Elige una talla para ver cuánto mide tu pie.';
+  if (typeof els.shoeDialog.showModal === 'function') els.shoeDialog.showModal();
+  else els.shoeDialog.setAttribute('open', '');
+}
+
+// ───────────────────────────── Cámara ─────────────────────────────
+
+function stopCamera() {
+  const s = state.cam.stream;
+  if (s) s.getTracks().forEach((t) => t.stop());
+  state.cam.stream = null;
+  state.cam.torchOn = false;
+  state.cam.torchAvailable = false;
+  els.video.srcObject = null;
+  els.btnTorch.hidden = true;
+  els.btnTorch.setAttribute('aria-pressed', 'false');
+}
+
+function showCameraError(title, message) {
+  els.camErrTitle.textContent = title;
+  els.camErrText.textContent = message;
+  els.cameraError.hidden = false;
+  els.cameraLoading.hidden = true;
+  els.cameraUi.classList.add('is-hidden');
+}
+
+function ensureCameraStream() {
+  if (state.cam.stream || state.cam.starting) return;
+  startCamera();
+}
+
+async function startCamera() {
+  if (state.cam.starting) return;
+  state.cam.starting = true;
+  stopCamera();
+  els.cameraError.hidden = true;
+  els.cameraLoading.hidden = false;
+  els.cameraUi.classList.add('is-hidden');
+  syncReferenceUI();
+
+  try {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      const err = new Error('unsupported');
+      err.name = 'Unsupported';
+      throw err;
+    }
+    const facing = state.cam.facing;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: facing === 'user' ? 'user' : { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+    });
+    state.cam.stream = stream;
+    els.video.srcObject = stream;
+    await els.video.play().catch(() => {});
+    const track = stream.getVideoTracks()[0];
+    const caps = (track && track.getCapabilities && track.getCapabilities()) || {};
+    state.cam.torchAvailable = !!caps.torch && facing !== 'user';
+    els.btnTorch.hidden = !state.cam.torchAvailable;
+    syncReferenceUI();
+    els.cameraLoading.hidden = true;
+    els.cameraUi.classList.remove('is-hidden');
+    track?.addEventListener('ended', () => {
+      if (state.screen === 'camera' && state.cam.stream === stream) {
+        stopCamera();
+        showCameraError('Cámara detenida', 'La cámara se ha detenido. Vuelve a intentarlo o usa una foto.');
+      }
+    });
+  } catch (err) {
+    const name = err?.name || '';
+    let title = 'No se puede abrir la cámara';
+    let msg = 'No se ha podido iniciar la cámara. Revisa los permisos del navegador e inténtalo de nuevo.';
+    if (name === 'Unsupported' || !window.isSecureContext) {
+      title = 'Hace falta una conexión segura';
+      msg = 'El navegador solo permite usar la cámara en páginas HTTPS (o en localhost). Abre la app desde su dirección https o usa una foto.';
+    } else if (name === 'NotAllowedError' || name === 'SecurityError') {
+      title = 'Permiso de cámara denegado';
+      msg = 'Permite el acceso a la cámara en los ajustes del navegador y vuelve a intentarlo. También puedes usar una foto.';
+    } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      title = 'No se ha encontrado cámara';
+      msg = 'Este dispositivo no tiene una cámara disponible. Puedes continuar con una foto del pie sobre el folio.';
+    } else if (name === 'NotReadableError' || name === 'AbortError') {
+      msg = 'La cámara está ocupada por otra aplicación. Ciérrala y vuelve a intentarlo.';
+    }
+    showCameraError(title, msg);
+  } finally {
+    state.cam.starting = false;
+  }
+}
+
+async function toggleTorch() {
+  const track = state.cam.stream?.getVideoTracks?.()[0];
+  if (!track || !state.cam.torchAvailable) return;
+  const next = !state.cam.torchOn;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: next }] });
+    state.cam.torchOn = next;
+    els.btnTorch.setAttribute('aria-pressed', String(next));
+  } catch {
+    toast('La linterna no está disponible en esta cámara');
+  }
+}
+
+async function flipCamera() {
+  state.cam.facing = state.cam.facing === 'environment' ? 'user' : 'environment';
+  stopCamera();
+  startCamera();
+}
+
+function makeWorkCanvas(srcW, srcH, maxSide = MAX_SIDE) {
+  const k = Math.min(1, maxSide / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * k));
+  const h = Math.max(1, Math.round(srcH * k));
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  return { canvas, ctx, w, h };
+}
+
+function captureFromVideo() {
+  const v = els.video;
+  if (!v.videoWidth || !v.videoHeight) { toast('La cámara aún no está lista'); return; }
+  const { canvas, ctx, w, h } = makeWorkCanvas(v.videoWidth, v.videoHeight);
+  ctx.drawImage(v, 0, 0, w, h);
+  stopCamera();
+  acceptSource(canvas, w, h);
+}
+
+function acceptSource(canvas, w, h) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const data = ctx.getImageData(0, 0, w, h);
+  state.source = { canvas, data, w, h };
+  enterAdjust({ autoDetect: true });
+}
+
+async function loadFile(file) {
+  if (!file) return;
+  try {
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch {
+      bitmap = await new Promise((resolve, reject) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('decode')); };
+        img.src = url;
+      });
+    }
+    const sw = bitmap.width || bitmap.naturalWidth;
+    const sh = bitmap.height || bitmap.naturalHeight;
+    if (!sw || !sh) throw new Error('empty');
+    const { canvas, ctx, w, h } = makeWorkCanvas(sw, sh);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    if (typeof bitmap.close === 'function') bitmap.close();
+    if (state.screen === 'camera') stopCamera();
+    acceptSource(canvas, w, h);
+  } catch {
+    toast('No se ha podido abrir la imagen. Prueba con otra foto (JPG o PNG).');
+  }
+}
+
+// ───────────────────────────── Ajustar folio ─────────────────────────────
+
+function autoRotate(corners) {
+  const c = orderQuad(corners);
+  const horiz = dist(c[0], c[1]) + dist(c[3], c[2]);
+  const vert = dist(c[0], c[3]) + dist(c[1], c[2]);
+  return horiz > vert;
+}
+
+function effectiveRotate() {
+  return state.rotateExplicit === null ? autoRotate(state.corners) : state.rotateExplicit;
+}
+
+function noDetectMessage() {
+  return state.useCard
+    ? '<strong>No se ha detectado la tarjeta automáticamente.</strong> Coloca las cuatro esquinas de la tarjeta o DNI a mano.'
+    : '<strong>No se ha detectado el folio automáticamente.</strong> Coloca las cuatro esquinas del papel a mano.';
+}
+
+/** Detección automática de la referencia activa (folio o tarjeta). */
+function detectReference(src) {
+  const ref = reference();
+  if (state.useCard) {
+    const det = detectPaperQuad(src.canvas, src.w, src.h, src.data, { expectAspect: ref.heightMm / ref.widthMm });
+    if (det.found) return det;
+    return { found: false, corners: defaultQuadFor(ref, src.w, src.h) };
+  }
+  return detectPaperQuad(src.canvas, src.w, src.h, src.data);
+}
+
+function enterAdjust({ autoDetect = false } = {}) {
+  const src = state.source;
+  if (!src) { goHome(); return; }
+
+  state.cal = null;
+  state.measure = null;
+
+  if (autoDetect) {
+    const det = detectReference(src);
+    state.corners = det.corners.map((p) => [p[0], p[1]]);
+    state.detectFound = det.found;
+    state.rotateExplicit = null;
+    showBanner(els.adjustBanner, det.found ? null : noDetectMessage());
+  }
+
+  // Textos según la referencia activa.
+  if (state.useCard) {
+    els.adjustTitle.textContent = 'Coloca las esquinas de la tarjeta';
+    els.adjustSub.textContent = 'Arrastra cada punto hasta una esquina de la tarjeta o DNI. Usa la lupa para afinar al píxel.';
+  } else {
+    els.adjustTitle.textContent = 'Coloca las esquinas del folio';
+    els.adjustSub.textContent = state.beside
+      ? 'Arrastra cada punto hasta una esquina del papel (el pie queda al lado). Usa la lupa para afinar.'
+      : 'Arrastra cada punto hasta una esquina del papel. Usa la lupa para afinar al píxel.';
+  }
+
+  // Lienzo de ajuste (copia reducida para la vista; las coordenadas viven en la imagen original).
+  const dk = Math.min(1, 1100 / Math.max(src.w, src.h));
+  const dw = Math.max(1, Math.round(src.w * dk));
+  const dh = Math.max(1, Math.round(src.h * dk));
+  els.adjustCanvas.width = dw;
+  els.adjustCanvas.height = dh;
+  const actx = els.adjustCanvas.getContext('2d');
+  actx.imageSmoothingQuality = 'high';
+  actx.drawImage(src.canvas, 0, 0, dw, dh);
+
+  buildCornerHandles();
+  syncAdjustUI();
+  showScreen('adjust');
+}
+
+function buildCornerHandles() {
+  if (cornerEls.length) return;
+  for (let i = 0; i < 4; i++) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'corner-handle';
+    b.dataset.index = String(i);
+    b.setAttribute('aria-label', `Esquina ${i + 1} del folio. Arrastra o usa las flechas del teclado para moverla.`);
+    bindCornerEvents(b, i);
+    els.adjustWrap.append(b);
+    cornerEls.push(b);
+  }
+}
+
+function pctAdjust(v, n) {
+  return `${(((v + 0.5) / n) * 100).toFixed(3)}%`;
+}
+
+function syncAdjustUI() {
+  const src = state.source;
+  if (!src || !state.corners) return;
+  const pts = [];
+  cornerEls.forEach((el, i) => {
+    const c = state.corners[i];
+    const px = pctAdjust(c[0], src.w);
+    const py = pctAdjust(c[1], src.h);
+    el.style.left = px;
+    el.style.top = py;
+    pts.push(`${(((c[0] + 0.5) / src.w) * 100).toFixed(3)},${(((c[1] + 0.5) / src.h) * 100).toFixed(3)}`);
+  });
+  els.quadPoly.setAttribute('points', pts.join(' '));
+  syncPressed(els.orientGroup, 'data-rotate', effectiveRotate());
+}
+
+function moveCornerToEvent(e) {
+  const src = state.source;
+  const r = els.adjustCanvas.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const x = clamp(((e.clientX - r.left) / r.width) * src.w - 0.5, 0, src.w - 1);
+  const y = clamp(((e.clientY - r.top) / r.height) * src.h - 0.5, 0, src.h - 1);
+  state.corners[state.drag.index] = [x, y];
+  syncAdjustUI();
+}
+
+function updateLoupe(e) {
+  const src = state.source;
+  const index = state.drag?.index;
+  if (index === undefined) return;
+  const c = state.corners[index];
+  const wrapRect = els.adjustWrap.getBoundingClientRect();
+  const stageRect = els.adjustStageWrap.getBoundingClientRect();
+  if (!wrapRect.width) return;
+
+  const lc = els.loupeCanvas;
+  const lctx = lc.getContext('2d');
+  // La lupa muestra ~30 px CSS alrededor del punto, con el zoom que haga falta.
+  const halfSrc = Math.max(6, (15 * src.w) / wrapRect.width);
+  lctx.imageSmoothingEnabled = true;
+  lctx.fillStyle = '#0b0d0c';
+  lctx.fillRect(0, 0, lc.width, lc.height);
+  lctx.drawImage(src.canvas, c[0] - halfSrc, c[1] - halfSrc, halfSrc * 2, halfSrc * 2, 0, 0, lc.width, lc.height);
+
+  const hxV = wrapRect.left + ((c[0] + 0.5) / src.w) * wrapRect.width;
+  const hyV = wrapRect.top + ((c[1] + 0.5) / src.h) * wrapRect.height;
+  const R = 84;
+  let lxV = clamp(hxV, R + 4, window.innerWidth - R - 4);
+  let lyV = hyV - 126;
+  if (lyV - R < 8) lyV = hyV + 126;
+  lyV = clamp(lyV, R + 6, window.innerHeight - R - 6);
+  els.loupe.style.left = `${lxV - stageRect.left}px`;
+  els.loupe.style.top = `${lyV - stageRect.top}px`;
+  els.loupe.hidden = false;
+}
+
+function hideLoupe() {
+  els.loupe.hidden = true;
+}
+
+function bindCornerEvents(el, index) {
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    el.setPointerCapture?.(e.pointerId);
+    el.focus({ preventScroll: true });
+    state.drag = { index };
+    el.classList.add('is-dragging');
+    moveCornerToEvent(e);
+    updateLoupe(e);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (state.drag?.index !== index) return;
+    moveCornerToEvent(e);
+    updateLoupe(e);
+  });
+  const end = () => {
+    if (state.drag?.index !== index) return;
+    state.drag = null;
+    el.classList.remove('is-dragging');
+    hideLoupe();
+    syncAdjustUI();
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+  el.addEventListener('keydown', (e) => {
+    let dx = 0, dy = 0;
+    if (e.key === 'ArrowLeft') dx = -1;
+    else if (e.key === 'ArrowRight') dx = 1;
+    else if (e.key === 'ArrowUp') dy = -1;
+    else if (e.key === 'ArrowDown') dy = 1;
+    else return;
+    e.preventDefault();
+    const unit = Math.max(2, Math.max(state.source.w, state.source.h) / 400) * (e.shiftKey ? 5 : 1);
+    const c = state.corners[index];
+    c[0] = clamp(c[0] + dx * unit, 0, state.source.w - 1);
+    c[1] = clamp(c[1] + dy * unit, 0, state.source.h - 1);
+    syncAdjustUI();
+  });
+}
+
+function redetectPaper() {
+  const src = state.source;
+  if (!src) return;
+  const det = detectReference(src);
+  state.corners = det.corners.map((p) => [p[0], p[1]]);
+  state.detectFound = det.found;
+  state.rotateExplicit = null;
+  syncAdjustUI();
+  if (det.found) {
+    showBanner(els.adjustBanner, null);
+    toast(state.useCard ? 'Tarjeta detectada' : 'Folio detectado');
+  } else {
+    showBanner(els.adjustBanner, noDetectMessage());
+  }
+}
+
+async function processPaper() {
+  const src = state.source;
+  if (!src) return;
+  const corners = orderQuad(state.corners);
+  const minFrac = state.useCard ? 0.003 : 0.025;
+  if (!isConvexQuad(corners) || polygonArea(corners) < minFrac * src.w * src.h) {
+    toast(state.useCard ? 'Las cuatro esquinas deben formar la tarjeta completa' : 'Las cuatro esquinas deben formar un folio completo');
+    return;
+  }
+  els.btnProcess.disabled = true;
+  await nextPaint();
+  try {
+    applyCalibration(state.rotateExplicit === null ? undefined : state.rotateExplicit, { keepMarkers: false });
+    showScreen('measure');
+  } catch (err) {
+    console.error(err);
+    toast('No se ha podido procesar la imagen');
+  } finally {
+    els.btnProcess.disabled = false;
+  }
+}
+
+// ───────────────────────────── Medir ─────────────────────────────
+
+function drawRuler(ctx, cal) {
+  const { S, x0, y0, x1, y1, vx0, vy0, vw, vh, mode, refW, refH, outW, outH } = cal;
+  const accent = '#e85d31';
+  const mono = 'ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace';
+  ctx.save();
+
+  if (mode === 'on') {
+    // Cuadrícula de centímetros dentro del folio.
+    ctx.lineWidth = 1;
+    for (let mm = 10; mm < refH; mm += 10) {
+      const y = Math.round(y0 + mm * S) + 0.5;
+      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(18,26,20,.17)' : 'rgba(18,26,20,.065)';
+      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+    }
+    for (let mm = 10; mm < refW; mm += 10) {
+      const x = Math.round(x0 + mm * S) + 0.5;
+      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(18,26,20,.14)' : 'rgba(18,26,20,.055)';
+      ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
+    }
+    // Borde del folio.
+    ctx.strokeStyle = 'rgba(12,18,14,.32)';
+    ctx.lineWidth = Math.max(1.5, 0.35 * S);
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  } else {
+    // Vista ampliada (tarjeta o pie al lado del folio): cuadrícula clara en todo el encuadre.
+    ctx.lineWidth = 1;
+    const gx = Math.ceil(vx0 / 10) * 10;
+    const gy = Math.ceil(vy0 / 10) * 10;
+    for (let mm = gx; mm <= vx0 + vw; mm += 10) {
+      const x = Math.round((mm - vx0) * S) + 0.5;
+      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.07)';
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, outH); ctx.stroke();
+    }
+    for (let mm = gy; mm <= vy0 + vh; mm += 10) {
+      const y = Math.round((mm - vy0) * S) + 0.5;
+      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.07)';
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(outW, y); ctx.stroke();
+    }
+    // Contorno de la referencia.
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = Math.max(1.6, 0.4 * S);
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    // Etiqueta de la referencia debajo de su esquina inferior izquierda.
+    const label = `${state.useCard ? 'Tarjeta/DNI' : `Folio ${reference().name}`} · ${String(refW).replace('.', ',')} × ${String(refH).replace('.', ',')} mm`;
+    const fontPx = Math.round(2.9 * S);
+    ctx.font = `700 ${fontPx}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const tw = ctx.measureText(label).width;
+    const lx = clamp(x0, 4 * S, outW - tw - 5.5 * S);
+    const ly = Math.min(outH - 8 * S, y1 + 4.5 * S);
+    ctx.fillStyle = 'rgba(11,13,12,.84)';
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath(); ctx.roundRect(lx - 1.6 * S, ly, tw + 3.2 * S, 5.6 * S, 2.2 * S); ctx.fill();
+    } else {
+      ctx.fillRect(lx - 1.6 * S, ly, tw + 3.2 * S, 5.6 * S);
+    }
+    ctx.fillStyle = '#ff9a78';
+    ctx.fillText(label, lx, ly + 2.9 * S);
+  }
+
+  // Regla vertical en centímetros (0 = borde superior de la referencia en la ortofoto).
+  ctx.strokeStyle = accent;
+  ctx.font = `700 ${Math.round(3.05 * S)}px ${mono}`;
+  ctx.textBaseline = 'middle';
+  if (mode === 'on') {
+    const rx = x0 - 3 * S;
+    ctx.lineWidth = Math.max(1.5, 0.35 * S);
+    ctx.beginPath(); ctx.moveTo(rx, y0); ctx.lineTo(rx, y1); ctx.stroke();
+    ctx.textAlign = 'right';
+    for (let mm = 0; mm <= refH; mm += 10) {
+      const y = y0 + mm * S;
+      const major = mm % 50 === 0;
+      ctx.lineWidth = major ? Math.max(1.6, 0.4 * S) : Math.max(1, 0.25 * S);
+      ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx - (major ? 4 : 2.2) * S, y); ctx.stroke();
+      if (major) {
+        ctx.fillStyle = accent;
+        ctx.fillText(String(mm / 10), rx - 4.8 * S, y + 0.5);
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${Math.round(2.6 * S)}px ${mono}`;
+    ctx.fillText('cm', rx - 2.2 * S, y0 - 8 * S);
+  } else {
+    // En la vista ampliada la regla va en el borde izquierdo y los números hacia dentro.
+    const rx = 2 * S;
+    ctx.lineWidth = Math.max(1.5, 0.32 * S);
+    ctx.beginPath(); ctx.moveTo(rx, 0); ctx.lineTo(rx, outH); ctx.stroke();
+    ctx.textAlign = 'left';
+    const mm0 = Math.ceil(vy0 / 10) * 10;
+    for (let mm = mm0; mm <= vy0 + vh; mm += 10) {
+      const y = (mm - vy0) * S;
+      const major = mm % 50 === 0;
+      ctx.lineWidth = major ? Math.max(1.6, 0.38 * S) : Math.max(1, 0.24 * S);
+      ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx + (major ? 4.5 : 2.4) * S, y); ctx.stroke();
+      if (major) {
+        const txt = String(mm / 10).replace('-', '−');
+        const tw = ctx.measureText(txt).width;
+        ctx.fillStyle = 'rgba(11,13,12,.72)';
+        ctx.fillRect(rx + 5 * S, y - 2.1 * S, tw + 1.6 * S, 4.2 * S);
+        ctx.fillStyle = '#ff9a78';
+        ctx.fillText(txt, rx + 5.8 * S, y + 0.4);
+      }
+    }
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${Math.round(2.6 * S)}px ${mono}`;
+    const topY = clamp((mm0 - vy0) * S - 4 * S, 4 * S, outH - 4 * S);
+    ctx.fillText('cm', rx + 5.8 * S, topY);
+  }
+  ctx.restore();
+}
+
+function redrawMeasureOverlay() {
+  const ctx = els.measureCanvas.getContext('2d');
+  ctx.drawImage(state.baseCanvas, 0, 0);
+  const { heel, toe } = state.markers;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(8,10,8,.5)';
+  ctx.lineWidth = Math.max(4.5, 1.4 * state.cal.S);
+  ctx.beginPath(); ctx.moveTo(heel.x, heel.y); ctx.lineTo(toe.x, toe.y); ctx.stroke();
+  ctx.strokeStyle = '#ff6b3d';
+  ctx.lineWidth = Math.max(2.2, 0.68 * state.cal.S);
+  ctx.beginPath(); ctx.moveTo(heel.x, heel.y); ctx.lineTo(toe.x, toe.y); ctx.stroke();
+}
+
+function pctRect(v, n) {
+  return `${(((v + 0.5) / n) * 100).toFixed(3)}%`;
+}
+
+function positionMarkerEls() {
+  const { cal, markers } = state;
+  els.handleHeel.style.left = pctRect(markers.heel.x, cal.outW);
+  els.handleHeel.style.top = pctRect(markers.heel.y, cal.outH);
+  els.handleToe.style.left = pctRect(markers.toe.x, cal.outW);
+  els.handleToe.style.top = pctRect(markers.toe.y, cal.outH);
+  // Etiquetas: si el punto queda pegado a un borde, la etiqueta salta al otro lado.
+  els.handleHeel.classList.toggle('is-flip', markers.heel.y < cal.outH * 0.14);
+  els.handleToe.classList.toggle('is-flip', markers.toe.y > cal.outH * 0.86);
+}
+
+function currentReading() {
+  const S = state.cal.S;
+  const cm = distanceCm(state.markers.heel, state.markers.toe, S);
+  const row = sizeForLength(cm, state.guide);
+  return { cm, row };
+}
+
+function updateReadout({ scroll = false } = {}) {
+  const { cm, row } = currentReading();
+  els.resCm.textContent = formatCm(cm);
+  els.resSize.textContent = String(row.size);
+  els.resRange.textContent = `Pie ${formatRange(row)} cm`;
+  els.resPreset.textContent = referenceLabel();
+  els.resPreset.title = reference().note;
+
+  els.resConfidence.classList.remove('is-medium', 'is-manual');
+  if (state.manual || !state.measure) {
+    els.resConfidence.classList.add('is-manual');
+    els.resConfidenceText.textContent = 'Ajuste manual de los puntos';
+  } else if (state.measure.confidence === 'alta') {
+    els.resConfidenceText.textContent = 'Detección automática · confianza alta';
+  } else {
+    els.resConfidence.classList.add('is-medium');
+    els.resConfidenceText.textContent = 'Detección automática · revisa los puntos';
+  }
+  highlightGuideRow(row.size, { scroll });
+}
+
+function renderMeasure() {
+  const { cal, rect } = state;
+
+  // Base cacheada: ortofoto + regla y cuadrícula (solo se redibuja la línea al arrastrar).
+  const base = document.createElement('canvas');
+  base.width = rect.width;
+  base.height = rect.height;
+  const bctx = base.getContext('2d');
+  bctx.putImageData(new ImageData(rect.data, rect.width, rect.height), 0, 0);
+  drawRuler(bctx, cal);
+  state.baseCanvas = base;
+
+  els.measureCanvas.width = rect.width;
+  els.measureCanvas.height = rect.height;
+  redrawMeasureOverlay();
+  positionMarkerEls();
+  updateReadout({ scroll: true });
+
+  if (cal.mode === 'card') {
+    showBanner(els.measureBanner, '<strong>Tarjeta como escala.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie (o de la plantilla de un zapato que ya te vaya bien). La regla y la cuadrícula están en centímetros reales.', 'info');
+  } else if (cal.mode === 'beside') {
+    showBanner(els.measureBanner, '<strong>Pie al lado del folio.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: la ortofoto ya está a escala.', 'info');
+  } else if (!state.measure) {
+    showBanner(els.measureBanner, '<strong>No se ha detectado el pie automáticamente.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: el resultado se actualiza al momento.');
+  } else if (state.measure.touchingEdge) {
+    showBanner(els.measureBanner, '<strong>El pie llega al borde del folio.</strong> Si los dedos o el talón sobresalen, coloca el pie en diagonal, usa A3 o arrastra los puntos hasta la punta real.');
+  } else {
+    showBanner(els.measureBanner, null);
+  }
+}
+
+function applyCalibration(rotate, { keepMarkers = false } = {}) {
+  const cal = computeCalibration(state.corners, reference(), { rotate, mode: placementMode() });
+  const rect = rectify(state.source.data, cal);
+  // Solo el folio con el pie encima permite segmentar el pie automáticamente.
+  const m = cal.mode === 'on' ? measureFoot(rect, cal) : { ok: false };
+  state.cal = cal;
+  state.rect = rect;
+  state.measure = m.ok ? m : null;
+  state.rotateExplicit = rotate === undefined ? null : rotate;
+
+  if (!keepMarkers) {
+    if (m.ok) {
+      state.markers = { heel: { x: m.heel.x, y: m.heel.y }, toe: { x: m.toe.x, y: m.toe.y } };
+      state.manual = false;
+    } else {
+      state.markers = defaultMarkers(cal);
+      state.manual = true;
+    }
+  } else {
+    for (const key of ['heel', 'toe']) {
+      state.markers[key].x = clamp(state.markers[key].x, 0, cal.outW - 1);
+      state.markers[key].y = clamp(state.markers[key].y, 0, cal.outH - 1);
+    }
+  }
+  renderMeasure();
+}
+
+function setManualAndRefresh() {
+  state.manual = true;
+  redrawMeasureOverlay();
+  positionMarkerEls();
+  updateReadout();
+}
+
+function moveMarkerToEvent(e, which) {
+  const cal = state.cal;
+  if (!cal) return;
+  const r = els.measureCanvas.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const x = clamp(((e.clientX - r.left) / r.width) * cal.outW - 0.5, 0, cal.outW - 1);
+  const y = clamp(((e.clientY - r.top) / r.height) * cal.outH - 0.5, 0, cal.outH - 1);
+  state.markers[which].x = x;
+  state.markers[which].y = y;
+  setManualAndRefresh();
+}
+
+function bindMarkerEvents(el, which) {
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    el.setPointerCapture?.(e.pointerId);
+    el.focus({ preventScroll: true });
+    state.dragMarker = which;
+    el.classList.add('is-dragging');
+    moveMarkerToEvent(e, which);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (state.dragMarker !== which) return;
+    moveMarkerToEvent(e, which);
+  });
+  const end = () => {
+    if (state.dragMarker !== which) return;
+    state.dragMarker = null;
+    el.classList.remove('is-dragging');
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+  el.addEventListener('keydown', (e) => {
+    let dx = 0, dy = 0;
+    if (e.key === 'ArrowLeft') dx = -1;
+    else if (e.key === 'ArrowRight') dx = 1;
+    else if (e.key === 'ArrowUp') dy = -1;
+    else if (e.key === 'ArrowDown') dy = 1;
+    else return;
+    e.preventDefault();
+    if (!state.cal) return;
+    const step = state.cal.S * (e.shiftKey ? 5 : 1); // 1 mm (o 5 mm con Mayús)
+    state.markers[which].x = clamp(state.markers[which].x + dx * step, 0, state.cal.outW - 1);
+    state.markers[which].y = clamp(state.markers[which].y + dy * step, 0, state.cal.outH - 1);
+    setManualAndRefresh();
+  });
+}
+
+function rotatePaper() {
+  if (!state.cal || !state.source) return;
+  const next = !state.cal.rotated;
+  els.btnRotatePaper.disabled = true;
+  nextPaint().then(() => {
+    try {
+      applyCalibration(next, { keepMarkers: false });
+      toast(next ? 'Folio tumbado: ortofoto girada 90°' : 'Folio vertical: ortofoto sin girar');
+    } finally {
+      els.btnRotatePaper.disabled = false;
+    }
+  });
+}
+
+// ───────────────────────────── Eventos e inicio ─────────────────────────────
+
+function bindEvents() {
+  document.querySelectorAll('[data-action="home"]').forEach((b) => b.addEventListener('click', () => goHome()));
+
+  bindRadioArrows(els.presetGroup);
+  bindRadioArrows(els.orientGroup);
+  bindRadioArrows(els.modeGroup);
+  bindRadioArrows(els.placementGroup);
+
+  // Referencia (folio o tarjeta/DNI) y colocación del pie
+  els.modeGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-use-card]');
+    if (!btn) return;
+    const v = btn.dataset.useCard === 'true';
+    if (v === state.useCard) return;
+    state.useCard = v;
+    storePrefs();
+    syncReferenceUI();
+  });
+  els.placementGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-beside]');
+    if (!btn) return;
+    const v = btn.dataset.beside === 'true';
+    if (v === state.beside) return;
+    state.beside = v;
+    storePrefs();
+    syncReferenceUI();
+  });
+
+  // Papel
+  els.presetGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-preset]');
+    if (!btn) return;
+    const id = btn.dataset.preset;
+    if (!PAPER_PRESETS[id] || id === state.presetId) return;
+    state.presetId = id;
+    storePrefs();
+    syncReferenceUI();
+    if (state.cam.stream) startCamera();
+  });
+
+  // Guía
+  els.btnGuide.addEventListener('click', openGuideDialog);
+  els.btnCloseGuide.addEventListener('click', () => els.guideDialog.close());
+  els.guideDialog.addEventListener('click', (e) => { if (e.target === els.guideDialog) els.guideDialog.close(); });
+
+  // Zapato que ya va bien
+  els.btnShoe.addEventListener('click', openShoeDialog);
+  els.btnCloseShoe.addEventListener('click', () => els.shoeDialog.close());
+  els.shoeDialog.addEventListener('click', (e) => { if (e.target === els.shoeDialog) els.shoeDialog.close(); });
+  els.shoeGrid.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-size]');
+    if (btn) selectShoeSize(Number(btn.dataset.size));
+  });
+
+  // Inicio / archivo
+  els.btnCamera.addEventListener('click', () => showScreen('camera'));
+  els.btnUploadHome.addEventListener('click', () => els.fileInput.click());
+  els.btnUploadCam.addEventListener('click', () => els.fileInput.click());
+  els.btnUploadErr.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', () => {
+    const f = els.fileInput.files?.[0];
+    els.fileInput.value = '';
+    if (f) loadFile(f);
+  });
+
+  // Cámara
+  els.btnCloseCam.addEventListener('click', () => goHome({ replace: state.screen === 'camera' }));
+  els.btnShutter.addEventListener('click', captureFromVideo);
+  els.btnFlip.addEventListener('click', flipCamera);
+  els.btnTorch.addEventListener('click', toggleTorch);
+  els.btnCamRetry.addEventListener('click', () => startCamera());
+  els.btnCamBack.addEventListener('click', () => showScreen('home', { replace: true }));
+
+  // Ajustar folio
+  els.btnAdjustBack.addEventListener('click', () => showScreen('camera'));
+  els.btnRedetect.addEventListener('click', redetectPaper);
+  els.btnProcess.addEventListener('click', processPaper);
+  els.orientGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rotate]');
+    if (!btn) return;
+    state.rotateExplicit = btn.dataset.rotate === 'true';
+    syncAdjustUI();
+  });
+
+  // Medir
+  els.btnMeasureBack.addEventListener('click', () => enterAdjust({ autoDetect: false }));
+  els.btnRestart.addEventListener('click', () => showScreen('camera'));
+  els.btnRotatePaper.addEventListener('click', rotatePaper);
+  bindMarkerEvents(els.handleHeel, 'heel');
+  bindMarkerEvents(els.handleToe, 'toe');
+
+  window.addEventListener('popstate', (e) => {
+    const name = e.state?.screen || 'home';
+    showScreen(name, { push: false });
+  });
+}
+
+function init() {
+  loadStoredPrefs();
+  syncReferenceUI();
+  els.guideNote.textContent = `${state.guide.label}`;
+  buildGuideTable(els.guideTable, null);
+  buildGuideTable(els.guideDialogTable, null);
+  buildShoeGrid();
+  bindEvents();
+  try { history.replaceState({ screen: 'home' }, ''); } catch { /* sin historial */ }
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+}
+
+init();

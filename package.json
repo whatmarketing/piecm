@@ -1,0 +1,12 @@
+{
+  "name": "talla-pie",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Mide la talla del pie con la cámara del móvil usando un folio como referencia métrica.",
+  "scripts": {
+    "start": "bun serve.js",
+    "test": "bun tests/core.test.mjs",
+    "samples": "bun tests/make_samples.mjs"
+  }
+}
