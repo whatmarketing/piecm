@@ -144,7 +144,7 @@
 
         <div class="card-hint" id="cardHint" hidden>
           <span class="card-hint-icon" aria-hidden="true"><svg class="icon"><use href="#i-card"/></svg></span>
-          <p><strong>Sin folio.</strong> Apoya el pie en el suelo y coloca una tarjeta o el DNI a su lado, con el lado largo paralelo al pie. Sirve también la plantilla de un zapato que ya te vaya bien. Después marcas las 4 esquinas de la tarjeta.</p>
+          <p><strong>Sin folio.</strong> Apoya el pie en el suelo y pon el DNI o una tarjeta a su lado (mejor a la izquierda del pie), con el lado largo paralelo. La app detecta la tarjeta y el pie solos: apunta, dispara y mide. Sirve también la plantilla de un zapato que ya te vaya bien.</p>
         </div>
 
         <div class="cta-row">
@@ -202,7 +202,7 @@
             <li>Luz uniforme y sin sombras duras sobre el folio.</li>
             <li>Pie descalzo o calcetín oscuro: un calcetín blanco sobre folio blanco no se distingue.</li>
             <li>Hasta unos 28 cm de pie caben en un A4; para pies mayores usa A3 o el modo «Al lado del folio».</li>
-            <li>Sin folio: una tarjeta o el DNI junto al pie da la escala; también puedes medir la plantilla de un zapato que ya te vaya bien.</li>
+            <li>Sin folio: el DNI o una tarjeta junto al pie dan la escala; la app detecta ambos sola. También puedes medir la plantilla de un zapato que ya te vaya bien.</li>
           </ul>
         </div>
       </section>
@@ -211,6 +211,7 @@
       <section class="screen screen-camera" id="screen-camera" data-screen="camera" aria-label="Cámara">
         <div class="camera-stage">
           <video id="video" playsinline autoplay muted></video>
+          <canvas class="cam-overlay" id="camOverlay" aria-hidden="true"></canvas>
           <div class="camera-ui" id="cameraUi">
             <div class="camera-top">
               <button class="icon-btn icon-btn-dark" id="btnCloseCam" type="button" aria-label="Cerrar cámara">
@@ -221,6 +222,7 @@
                 <svg class="icon" aria-hidden="true"><use href="#i-flash"/></svg>
               </button>
             </div>
+            <p class="cam-status" id="camStatus" hidden><span class="cam-status-dot" aria-hidden="true"></span><span id="camStatusText">Tarjeta detectada</span></p>
             <div class="guide" id="camGuide" aria-hidden="true">
               <svg viewBox="0 0 210 297" preserveAspectRatio="none">
                 <rect x="2" y="2" width="206" height="293" rx="7" fill="none" stroke="currentColor" stroke-opacity=".55" stroke-width="2" stroke-dasharray="9 7" vector-effect="non-scaling-stroke"/>
@@ -314,7 +316,7 @@
         <div class="screen-head">
           <button class="btn btn-ghost btn-back" id="btnMeasureBack" type="button">
             <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
-            <span>Ajustar folio</span>
+            <span id="measureBackLabel">Ajustar folio</span>
           </button>
           <p class="step-tag">Paso 3 de 3</p>
         </div>
@@ -359,7 +361,7 @@
         <div class="measure-actions">
           <button class="btn btn-outline" id="btnRotatePaper" type="button">
             <svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg>
-            <span>Girar folio 90°</span>
+            <span id="rotatePaperLabel">Girar folio 90°</span>
           </button>
           <button class="btn btn-outline" id="btnRestart" type="button">
             <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>

@@ -1,7 +1,7 @@
 // PieCm — controlador de la interfaz: cámara, ajuste de esquinas, medición y guía de tallas.
 import {
-  PAPER_PRESETS, CARD_REF, detectPaperQuad, defaultQuadFor, computeCalibration, rectify, measureFoot,
-  defaultMarkers, distanceCm,
+  PAPER_PRESETS, CARD_REF, detectPaperQuad, detectCardQuad, detectCardFromPixels, defaultQuadFor,
+  computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm,
 } from './vision.js';
 import { orderQuad, isConvexQuad, polygonArea, dist } from './geometry.js';
 import { SIZE_GUIDE, guideRanges, sizeForLength, formatCm, formatRange } from './sizes.js';
@@ -17,6 +17,7 @@ const els = {
   btnCamera: $('btnCamera'), btnUploadHome: $('btnUploadHome'), btnGuide: $('btnGuide'),
   btnShoe: $('btnShoe'), shoeDialog: $('shoeDialog'), shoeGrid: $('shoeGrid'), shoeResult: $('shoeResult'), btnCloseShoe: $('btnCloseShoe'),
   video: $('video'), cameraUi: $('cameraUi'), camHint: $('camHint'), btnCloseCam: $('btnCloseCam'),
+  camOverlay: $('camOverlay'), camStatus: $('camStatus'), camStatusText: $('camStatusText'),
   btnTorch: $('btnTorch'), guideTag: $('guideTag'), camGuide: $('camGuide'), btnFlip: $('btnFlip'), btnShutter: $('btnShutter'),
   btnUploadCam: $('btnUploadCam'), cameraLoading: $('cameraLoading'), cameraError: $('cameraError'),
   camErrTitle: $('camErrTitle'), camErrText: $('camErrText'), btnCamRetry: $('btnCamRetry'),
@@ -31,6 +32,7 @@ const els = {
   measureWrap: $('measureWrap'), measureCanvas: $('measureCanvas'),
   handleHeel: $('handleHeel'), handleToe: $('handleToe'),
   btnRotatePaper: $('btnRotatePaper'), btnRestart: $('btnRestart'),
+  measureBackLabel: $('measureBackLabel'), rotatePaperLabel: $('rotatePaperLabel'),
   guideTable: $('guideTable'), guideNote: $('guideNote'),
   fileInput: $('fileInput'), toast: $('toast'), guideDialog: $('guideDialog'),
   btnCloseGuide: $('btnCloseGuide'), guideDialogTable: $('guideDialogTable'),
@@ -53,7 +55,10 @@ const state = {
   measure: null,         // resultado de measureFoot
   markers: null,         // { heel:{x,y}, toe:{x,y} } en px de la ortofoto
   manual: false,
-  cam: { stream: null, facing: 'environment', torchOn: false, torchAvailable: false, starting: false },
+  cam: {
+    stream: null, facing: 'environment', torchOn: false, torchAvailable: false, starting: false,
+    liveOn: false, liveTimer: null, liveCanvas: null, liveCtx: null, liveNorm: null,
+  },
   drag: null,
   dragMarker: null,
 };
@@ -128,12 +133,15 @@ function syncReferenceUI() {
   els.presetNote.textContent = (PAPER_PRESETS[state.presetId] || PAPER_PRESETS.a4).note;
   els.modeNote.textContent = state.useCard ? 'Sin folio · tarjeta 54 × 85,6 mm' : (state.beside ? 'Folio con el pie al lado' : 'Folio de papel');
   els.placementNote.textContent = state.beside ? 'Pie en el suelo, junto al folio' : 'Pie encima del folio';
-  els.guideTag.textContent = state.useCard ? 'Tarjeta o DNI' : `Folio ${ref.name}`;
+  els.guideTag.textContent = state.useCard ? 'DNI o tarjeta' : `Folio ${ref.name}`;
   els.camGuide.classList.toggle('guide--small', state.useCard);
   els.camGuide.style.aspectRatio = `${ref.widthMm} / ${ref.heightMm}`;
   els.camHint.textContent = state.useCard
-    ? 'Coloca la tarjeta en la guía y el pie a su lado, sin cortarlo'
+    ? 'Encuadra el DNI junto al pie'
     : `Coloca el folio ${ref.name} vertical dentro de la guía`;
+  els.measureBackLabel.textContent = state.useCard ? 'Ajustar tarjeta' : 'Ajustar folio';
+  els.rotatePaperLabel.textContent = state.useCard ? 'Girar 90°' : 'Girar folio 90°';
+  if (!state.useCard) stopLiveDetect();
 }
 
 function syncPressed(group, attr, value) {
@@ -281,6 +289,7 @@ function openShoeDialog() {
 // ───────────────────────────── Cámara ─────────────────────────────
 
 function stopCamera() {
+  stopLiveDetect();
   const s = state.cam.stream;
   if (s) s.getTracks().forEach((t) => t.stop());
   state.cam.stream = null;
@@ -300,7 +309,7 @@ function showCameraError(title, message) {
 }
 
 function ensureCameraStream() {
-  if (state.cam.stream || state.cam.starting) return;
+  if (state.cam.stream || state.cam.starting) { startLiveDetect(); return; }
   startCamera();
 }
 
@@ -338,6 +347,7 @@ async function startCamera() {
     syncReferenceUI();
     els.cameraLoading.hidden = true;
     els.cameraUi.classList.remove('is-hidden');
+    startLiveDetect();
     track?.addEventListener('ended', () => {
       if (state.screen === 'camera' && state.cam.stream === stream) {
         stopCamera();
@@ -385,6 +395,109 @@ async function flipCamera() {
   startCamera();
 }
 
+// ─────────────────── Detección en directo (solo modo tarjeta/DNI) ───────────────────
+
+const LIVE_MAX_SIDE = 560;   // lado mayor de la miniatura analizada
+const LIVE_INTERVAL = 160;   // ms entre análisis (si el análisis acaba antes)
+
+function stopLiveDetect() {
+  const cam = state.cam;
+  if (cam.liveTimer) { clearTimeout(cam.liveTimer); cam.liveTimer = null; }
+  cam.liveOn = false;
+  setLiveDetection(null);
+}
+
+function startLiveDetect() {
+  const cam = state.cam;
+  if (!state.useCard || cam.liveOn || !cam.stream) return;
+  cam.liveOn = true;
+  cam.liveTimer = setTimeout(liveDetectTick, 140);
+}
+
+function liveDetectTick() {
+  const cam = state.cam;
+  cam.liveTimer = null;
+  if (!cam.liveOn || state.screen !== 'camera' || !cam.stream) return;
+  const t0 = performance.now();
+  let norm = null;
+  try {
+    const v = els.video;
+    if (v.videoWidth && v.readyState >= 2 && cam.facing !== 'user') {
+      const k = Math.min(1, LIVE_MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
+      const pw = Math.max(48, Math.round(v.videoWidth * k));
+      const ph = Math.max(48, Math.round(v.videoHeight * k));
+      if (!cam.liveCanvas) {
+        cam.liveCanvas = document.createElement('canvas');
+        cam.liveCtx = cam.liveCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (cam.liveCanvas.width !== pw) cam.liveCanvas.width = pw;
+      if (cam.liveCanvas.height !== ph) cam.liveCanvas.height = ph;
+      cam.liveCtx.drawImage(v, 0, 0, pw, ph);
+      const { data } = cam.liveCtx.getImageData(0, 0, pw, ph);
+      const res = detectCardFromPixels(data, pw, ph, CARD_REF.heightMm / CARD_REF.widthMm);
+      if (res.found && res.score >= 1.08) {
+        norm = res.corners.map(([x, y]) => [(x + 0.5) / pw, (y + 0.5) / ph]);
+      }
+    }
+  } catch { norm = null; }
+  setLiveDetection(norm);
+  const elapsed = performance.now() - t0;
+  if (cam.liveOn) cam.liveTimer = setTimeout(liveDetectTick, Math.max(70, LIVE_INTERVAL - elapsed));
+}
+
+function setLiveDetection(norm) {
+  const cam = state.cam;
+  const was = !!cam.liveNorm;
+  cam.liveNorm = norm;
+  const on = !!norm;
+  if (was !== on) {
+    els.camStatus.hidden = !on;
+    els.cameraUi.classList.toggle('is-locked', on);
+  }
+  drawLiveOverlay();
+}
+
+/** Dibuja el contorno de la tarjeta detectada sobre el vídeo (object-fit: cover). */
+function drawLiveOverlay() {
+  const canvas = els.camOverlay;
+  const stage = els.video.parentElement;
+  const r = stage.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cw = Math.round(r.width * dpr), ch = Math.round(r.height * dpr);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, cw, ch);
+  const norm = state.cam.liveNorm;
+  const v = els.video;
+  if (!norm || !v.videoWidth || !v.videoHeight) return;
+  const scale = Math.max(r.width / v.videoWidth, r.height / v.videoHeight);
+  const dw = v.videoWidth * scale, dh = v.videoHeight * scale;
+  const ox = (r.width - dw) / 2, oy = (r.height - dh) / 2;
+  const pts = norm.map(([nx, ny]) => [ox + nx * dw, oy + ny * dh]);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255, 107, 61, 0.16)';
+  ctx.fill();
+  ctx.lineWidth = 4.5;
+  ctx.strokeStyle = 'rgba(8, 10, 8, 0.55)';
+  ctx.stroke();
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = '#ff6b3d';
+  ctx.stroke();
+  for (const [x, y] of pts) {
+    ctx.fillStyle = '#0b0d0c';
+    ctx.fillRect(x - 4.5, y - 4.5, 9, 9);
+    ctx.fillStyle = '#ff6b3d';
+    ctx.fillRect(x - 3, y - 3, 6, 6);
+  }
+  ctx.restore();
+}
+
 function makeWorkCanvas(srcW, srcH, maxSide = MAX_SIDE) {
   const k = Math.min(1, maxSide / Math.max(srcW, srcH));
   const w = Math.max(1, Math.round(srcW * k));
@@ -409,6 +522,26 @@ function acceptSource(canvas, w, h) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const data = ctx.getImageData(0, 0, w, h);
   state.source = { canvas, data, w, h };
+  if (state.useCard) {
+    const det = detectReference(state.source);
+    if (det.found && det.confidence === 'alta') {
+      // Flujo ágil: tarjeta detectada con seguridad → directo a medir (sin pantalla de ajuste).
+      const fromCam = state.screen === 'camera';
+      state.corners = det.corners.map((p) => [p[0], p[1]]);
+      state.detectFound = true;
+      state.rotateExplicit = null;
+      try {
+        applyCalibration(undefined, { keepMarkers: false });
+        showScreen('measure', { replace: fromCam });
+        toast('Tarjeta detectada');
+        return;
+      } catch (err) {
+        console.warn('La medición directa falló; se abre el ajuste', err);
+      }
+    }
+    enterAdjust({ det });
+    return;
+  }
   enterAdjust({ autoDetect: true });
 }
 
@@ -463,26 +596,26 @@ function noDetectMessage() {
 function detectReference(src) {
   const ref = reference();
   if (state.useCard) {
-    const det = detectPaperQuad(src.canvas, src.w, src.h, src.data, { expectAspect: ref.heightMm / ref.widthMm });
+    const det = detectCardQuad(src.canvas, src.w, src.h, src.data);
     if (det.found) return det;
-    return { found: false, corners: defaultQuadFor(ref, src.w, src.h) };
+    return { found: false, corners: defaultQuadFor(ref, src.w, src.h), confidence: 'none' };
   }
   return detectPaperQuad(src.canvas, src.w, src.h, src.data);
 }
 
-function enterAdjust({ autoDetect = false } = {}) {
+function enterAdjust({ autoDetect = false, det = null } = {}) {
   const src = state.source;
   if (!src) { goHome(); return; }
 
   state.cal = null;
   state.measure = null;
 
-  if (autoDetect) {
-    const det = detectReference(src);
-    state.corners = det.corners.map((p) => [p[0], p[1]]);
-    state.detectFound = det.found;
+  if (det || autoDetect) {
+    const d = det || detectReference(src);
+    state.corners = d.corners.map((p) => [p[0], p[1]]);
+    state.detectFound = d.found;
     state.rotateExplicit = null;
-    showBanner(els.adjustBanner, det.found ? null : noDetectMessage());
+    showBanner(els.adjustBanner, d.found ? null : noDetectMessage());
   }
 
   // Textos según la referencia activa.
@@ -859,9 +992,17 @@ function renderMeasure() {
   updateReadout({ scroll: true });
 
   if (cal.mode === 'card') {
-    showBanner(els.measureBanner, '<strong>Tarjeta como escala.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie (o de la plantilla de un zapato que ya te vaya bien). La regla y la cuadrícula están en centímetros reales.', 'info');
+    if (state.measure) {
+      showBanner(els.measureBanner, '<strong>Todo automático.</strong> La tarjeta, el talón y la punta se han detectado solos. Revisa que los puntos caigan en los extremos del pie; si no, arrástralos.', 'info');
+    } else {
+      showBanner(els.measureBanner, '<strong>Tarjeta como escala.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie (o de la plantilla de un zapato que ya te vaya bien). La regla y la cuadrícula están en centímetros reales.', 'info');
+    }
   } else if (cal.mode === 'beside') {
-    showBanner(els.measureBanner, '<strong>Pie al lado del folio.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: la ortofoto ya está a escala.', 'info');
+    if (state.measure) {
+      showBanner(els.measureBanner, '<strong>Pie detectado junto al folio.</strong> Revisa talón y punta; arrástralos si hace falta.', 'info');
+    } else {
+      showBanner(els.measureBanner, '<strong>Pie al lado del folio.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: la ortofoto ya está a escala.', 'info');
+    }
   } else if (!state.measure) {
     showBanner(els.measureBanner, '<strong>No se ha detectado el pie automáticamente.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: el resultado se actualiza al momento.');
   } else if (state.measure.touchingEdge) {
@@ -874,8 +1015,8 @@ function renderMeasure() {
 function applyCalibration(rotate, { keepMarkers = false } = {}) {
   const cal = computeCalibration(state.corners, reference(), { rotate, mode: placementMode() });
   const rect = rectify(state.source.data, cal);
-  // Solo el folio con el pie encima permite segmentar el pie automáticamente.
-  const m = cal.mode === 'on' ? measureFoot(rect, cal) : { ok: false };
+  // Segmentación automática del pie: sobre el folio, o en el suelo junto a la referencia.
+  const m = cal.mode === 'on' ? measureFoot(rect, cal) : measureFloorFoot(rect, cal);
   state.cal = cal;
   state.rect = rect;
   state.measure = m.ok ? m : null;

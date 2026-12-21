@@ -4,6 +4,7 @@
 import {
   detectQuadFromPixels, refineQuad, computeCalibration, rectify, measureFoot,
   defaultMarkers, distanceCm, PAPER_PRESETS, CARD_REF, defaultQuadFor,
+  detectCardFromPixels, refineQuadGradient, measureFloorFoot,
 } from '../js/vision.js';
 import { homography, applyH, dist } from '../js/geometry.js';
 import { sizeForLength, formatCm, guideRanges, SIZE_GUIDE } from '../js/sizes.js';
@@ -45,8 +46,44 @@ function projectPaper({ imgW = 1200, imgH = 900, paper = PAPER, height = 900, ti
   return [project(0, 0), project(W, 0), project(W, H), project(0, H)];
 }
 
-/** Escena procedural: suelo, folio (con su sombreado) y silueta de pie de longitud `footMm`. */
-function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm = 264, footAngleDeg = 6, shadow = true, seed = 7, footOffset = [0, 0] }) {
+/**
+ * Color de la referencia (mm de plano). null fuera de ella. Estilos: 'paper' (folio blanco),
+ * 'dni' (DNI 3.0 azul muy claro con foto, chip y bandas de texto), 'blue' (tarjeta bancaria
+ * azul oscuro) y 'red' (tarjeta naranja). Las tarjetas llevan esquinas redondeadas (3,2 mm).
+ */
+function refColorAt(mmx, mmy, W, H, style) {
+  if (mmx < 0 || mmx > W || mmy < 0 || mmy > H) return null;
+  if (style !== 'paper') {
+    const rad = 3.2;
+    const qx = mmx < rad ? rad - mmx : mmx > W - rad ? mmx - (W - rad) : 0;
+    const qy = mmy < rad ? rad - mmy : mmy > H - rad ? mmy - (H - rad) : 0;
+    if (qx > 0 && qy > 0 && qx * qx + qy * qy > rad * rad) return null;
+  }
+  const shade = 0.86 + 0.14 * Math.min(1, mmy / H);
+  let r, g, b;
+  if (style === 'dni') {
+    const t = mmy / H;
+    r = 210 - 14 * t; g = 224 - 12 * t; b = 236 - 6 * t;
+    if (mmx > W * 0.52 && mmx < W * 0.86 && mmy > H * 0.12 && mmy < H * 0.30) { r = 190; g = 198; b = 204; } // foto
+    if (mmx > W * 0.60 && mmx < W * 0.78 && mmy > H * 0.40 && mmy < H * 0.50) { r = 182; g = 154; b = 98; } // chip
+    if (mmy > H * 0.66 && mmy < H * 0.71 && mmx > W * 0.10 && mmx < W * 0.90) { r = 54; g = 62; b = 86; } // banda
+    if (mmy > H * 0.75 && mmy < H * 0.78 && mmx > W * 0.10 && mmx < W * 0.72) { r = 88; g = 96; b = 116; }
+  } else if (style === 'blue') {
+    r = 26 + 5 * Math.sin(mmy / 9); g = 54; b = 118 + 8 * Math.sin(mmy / 14);
+    if (mmx > W * 0.14 && mmx < W * 0.86 && mmy > H * 0.70 && mmy < H * 0.78) { r = 196; g = 202; b = 208; }
+  } else if (style === 'red') {
+    r = 196; g = 62 + 8 * Math.sin(mmy / 12); b = 46;
+    if (mmx > W * 0.55 && mmx < W * 0.86 && mmy > H * 0.30 && mmy < H * 0.50) { r = 240; g = 236; b = 226; }
+  } else {
+    r = 242; g = 240; b = 234;
+  }
+  r *= shade; g *= shade; b *= shade;
+  if (Math.min(mmx, W - mmx, mmy, H - mmy) < 0.8) { r *= 0.9; g *= 0.9; b *= 0.9; }
+  return [r, g, b];
+}
+
+/** Escena procedural: suelo, referencia (con su color/sombreado) y silueta de pie de longitud `footMm`. */
+function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm = 264, footAngleDeg = 6, shadow = true, seed = 7, footOffset = [0, 0], floor = 'wood', refStyle = 'paper' }) {
   const data = new Uint8ClampedArray(imgW * imgH * 4);
   const rand = rng(seed);
   const W = paper.widthMm, H = paper.heightMm;
@@ -77,15 +114,14 @@ function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm =
       const o = (py * imgW + px) * 4;
       const n = rand() * 14 - 7;
       const vig = 1 - 0.22 * Math.hypot((px - imgW / 2) / imgW, (py - imgH / 2) / imgH);
-      let r = (128 + n + 10 * Math.sin(py / 90)) * vig;
-      let g = (108 + n + 8 * Math.sin(px / 130)) * vig;
-      let b = (86 + n) * vig;
+      let r, g, b;
+      if (floor === 'gray') { r = 152 + n; g = 153 + n; b = 154 + n; }
+      else if (floor === 'light') { r = 196 + n + 5 * Math.sin(py / 70); g = 192 + n; b = 184 + n; }
+      else { r = 128 + n + 10 * Math.sin(py / 90); g = 108 + n + 8 * Math.sin(px / 130); b = 86 + n; }
+      r *= vig; g *= vig; b *= vig;
       const [mmx, mmy] = applyH(Hmm, px + 0.5, py + 0.5);
-      if (mmx >= 0 && mmx <= W && mmy >= 0 && mmy <= H) {
-        const shade = 0.86 + 0.14 * Math.min(1, mmy / H);
-        r = 242 * shade; g = 240 * shade; b = 234 * shade;
-        if (Math.min(mmx, W - mmx, mmy, H - mmy) < 0.8) { r *= 0.9; g *= 0.9; b *= 0.9; }
-      }
+      const rc = refColorAt(mmx, mmy, W, H, refStyle);
+      if (rc) { r = rc[0]; g = rc[1]; b = rc[2]; }
       // El pie puede estar sobre la referencia o en el suelo, a su lado.
       if (inFootShadow(mmx, mmy)) { r *= 0.72; g *= 0.72; b *= 0.74; }
       if (inFoot(mmx, mmy)) {
@@ -149,6 +185,30 @@ function check(name, cond, detail = '') {
 function cornerError(detected, corners) {
   // empareja cada esquina detectada con la proyectada más cercana
   return corners.map((c) => Math.min(...detected.map((d) => dist(c, d))));
+}
+
+/** Réplica sin canvas de detectCardQuad: reducción + detectCardFromPixels + refinado por gradiente. */
+function detectCardInImage(img, opts = {}) {
+  const maxSide = opts.maxSide || 720;
+  const small = downscale(img, maxSide);
+  const t0 = performance.now();
+  const det = detectCardFromPixels(small.data, small.width, small.height, CARD_REF.heightMm / CARD_REF.widthMm);
+  const ms = performance.now() - t0;
+  if (!det.found) return { found: false, ms };
+  const sxk = img.width / small.width, syk = img.height / small.height;
+  let cs = det.corners.map(([x, y]) => [(x + 0.5) * sxk - 0.5, (y + 0.5) * syk - 0.5]);
+  let refined = false;
+  if (opts.refine !== false) {
+    const band = Math.max(8, Math.ceil(4 * Math.max(sxk, syk)) + 4);
+    let r = refineQuadGradient(img, cs, band);
+    if (r) {
+      const r2 = refineQuadGradient(img, r, 3);
+      if (r2) r = r2;
+      cs = r;
+      refined = true;
+    }
+  }
+  return { found: true, corners: cs, refined, det, ms };
 }
 
 // ── Escenario 1: A4, cámara casi cenital (12°), pie 26,4 cm, sombra ──
@@ -239,9 +299,9 @@ function cornerError(detected, corners) {
   check('no detecta folio inexistente', !detectQuadFromPixels(data, W, H).found);
 }
 
-// ── Escenario 7: sin folio — tarjeta/DNI junto al pie, ortofoto ampliada ──
+// ── Escenario 7: sin folio — DNI 3.0 (azul muy claro) junto al pie, detección y medida automáticas ──
 {
-  console.log('Escenario 7: tarjeta/DNI (54 × 85,6 mm) con el pie al lado, 26,6 cm');
+  console.log('Escenario 7: DNI 3.0 (azul muy claro) junto al pie, 26,6 cm (automático)');
   const card = CARD_REF;
   const gapMm = 14;
   const footLen = 266;
@@ -249,17 +309,12 @@ function cornerError(detected, corners) {
   const footCy = card.heightMm / 2;
   const off = [footCx - card.widthMm / 2, 0];
   const corners = projectPaper({ paper: card, height: 680, tilt: 8, yaw: 3, f: 1000, lookAt: [95, 43] });
-  const img = renderScene({ corners, paper: card, footMm: footLen, footAngleDeg: 7, seed: 31, footOffset: off });
-  const small = downscale(img, 320);
-  const det = detectQuadFromPixels(small.data, small.width, small.height, { expectAspect: card.heightMm / card.widthMm });
-  check('detecta la tarjeta (no el pie)', det.found);
-  const sxk = img.width / small.width, syk = img.height / small.height;
-  let cs = det.corners.map(([x, y]) => [(x + 0.5) * sxk - 0.5, (y + 0.5) * syk - 0.5]);
-  const ref = refineQuad(img, cs, det.thr, Math.max(14, 7 * Math.max(sxk, syk)));
-  if (ref) cs = ref;
-  const errs = cornerError(cs, corners);
-  check('esquinas de la tarjeta', errs.every((e) => e < 1.5), `error px: ${errs.map((e) => e.toFixed(2)).join(', ')}`);
-  const cal = computeCalibration(cs, card, { mode: 'card' });
+  const img = renderScene({ corners, paper: card, footMm: footLen, footAngleDeg: 7, seed: 31, footOffset: off, refStyle: 'dni' });
+  const det = detectCardInImage(img);
+  check('detecta el DNI (claro, sobre tarima)', det.found);
+  const errs = det.found ? cornerError(det.corners, corners) : [99];
+  check('esquinas del DNI refinadas a subpíxel', det.found && det.refined && errs.every((e) => e < 1), `${errs.map((e) => e.toFixed(2)).join(', ')} px · ${det.ms.toFixed(1)} ms`);
+  const cal = computeCalibration(det.found ? det.corners : corners, card, { mode: 'card' });
   check('calibración tarjeta', cal.mode === 'card' && cal.S === 4 && !cal.rotated, `S=${cal.S}, ${cal.outW}×${cal.outH}`);
   const rect = rectify(img, cal);
   // La ortofoto se ancla a la esquina superior izquierda de la tarjeta tal como se ve en la foto:
@@ -274,19 +329,33 @@ function cornerError(detected, corners) {
   const skin = [px(inside(-1)), px(inside(1))].every(([r, g, b]) => r > 170 && g > 120 && g < 200 && r - g > 30);
   check('talón y punta reales en la ortofoto (piel)', skin, `heel=${px(inside(-1))}, toe=${px(inside(1))}`);
   const cardC = mmToPx(card.widthMm / 2, card.heightMm / 2);
-  check('tarjeta en su sitio (color claro)', px(cardC)[0] >= 220, `color=${px(cardC)}`);
+  check('DNI en su sitio (azul claro)', px(cardC)[2] > 200 && px(cardC)[0] < 230, `color=${px(cardC)}`);
   check('escala correcta: 26,6 cm entre talón y punta', Math.abs(distanceCm(heel, toe, cal.S) - 26.6) < 0.05, `${distanceCm(heel, toe, cal.S).toFixed(2)} cm`);
   check('measureFoot no segmenta en modo tarjeta', measureFoot(rect, cal).ok === false);
+
+  // Medición automática del pie en el suelo junto a la tarjeta: cero toques.
+  const auto = measureFloorFoot(rect, cal);
+  check('pie junto al DNI detectado y medido solo', auto.ok, auto.ok ? `${auto.lengthCm.toFixed(2)} cm, aspecto ${auto.aspect.toFixed(2)}` : 'no detectado');
+  if (auto.ok) {
+    check('longitud automática 26,6 ± 0,25 cm', Math.abs(auto.lengthCm - 26.6) < 0.25, `${auto.lengthCm.toFixed(2)} cm`);
+    check('talla 42', sizeForLength(auto.lengthCm).size === 42, `talla ${sizeForLength(auto.lengthCm).size}`);
+    check('no toca el borde', !auto.touchingEdge);
+  }
   const dm = defaultMarkers(cal);
-  check('marcadores manuales dentro de la vista', dm.heel.y < cal.outH && dm.toe.y > 0 && Math.abs(distanceCm(dm.heel, dm.toe, cal.S) - 24) < 0.01);
+  check('marcadores manuales a la derecha de la tarjeta, 24 cm', dm.heel.x > cal.x1 && Math.abs(distanceCm(dm.heel, dm.toe, cal.S) - 24) < 0.01 && dm.heel.y < cal.outH && dm.toe.y > 0, `${distanceCm(dm.heel, dm.toe, cal.S).toFixed(2)} cm, x=${dm.heel.x.toFixed(0)}`);
   const dq = defaultQuadFor(card, 1200, 900);
   check('cuadrilátero inicial con proporción de tarjeta', Math.abs((dq[2][1] - dq[1][1]) / (dq[1][0] - dq[0][0]) - card.heightMm / card.widthMm) < 0.01);
 
   // La búsqueda de tarjeta no debe confundir un folio A4 con una tarjeta.
   const a4img = renderScene({ corners: projectPaper({ height: 760, tilt: 12, yaw: 4 }), footMm: 265 });
   const a4small = downscale(a4img, 320);
-  const asCard = detectQuadFromPixels(a4small.data, a4small.width, a4small.height, { expectAspect: card.heightMm / card.widthMm });
+  const asCard = detectCardFromPixels(a4small.data, a4small.width, a4small.height);
   check('un folio A4 no se detecta como tarjeta', asCard.found === false);
+
+  // Sin pie junto a la tarjeta: no inventa medición.
+  const emptyImg = renderScene({ corners, paper: card, footMm: 0, refStyle: 'dni' });
+  const rectE = rectify(emptyImg, cal);
+  check('sin pie junto al DNI no inventa medida', measureFloorFoot(rectE, cal).ok === false);
 }
 
 // ── Escenario 8: folio con el pie al lado (sin pisar el papel), 27,0 cm ──
@@ -311,8 +380,79 @@ function cornerError(detected, corners) {
   check('escala correcta: 27,0 cm', Math.abs(distanceCm(heel, toe, cal.S) - 27.0) < 0.05, `${distanceCm(heel, toe, cal.S).toFixed(2)} cm`);
   check('folio dentro de la vista', px(mmToPx(105, 148.5))[0] > 200, `center=${px(mmToPx(105, 148.5))}`);
   check('measureFoot no segmenta en modo al lado', measureFoot(rect, cal).ok === false);
+  const auto = measureFloorFoot(rect, cal);
+  check('pie al lado del folio detectado y medido solo', auto.ok && Math.abs(auto.lengthCm - 27.0) < 0.25, auto.ok ? `${auto.lengthCm.toFixed(2)} cm` : 'no detectado');
 }
 
+// ── Escenario 9: tarjeta bancaria azul oscuro sobre suelo claro + pie 24,8 cm ──
+{
+  console.log('Escenario 9: tarjeta azul oscuro sobre suelo claro, 24,8 cm');
+  const card = CARD_REF;
+  const footLen = 248;
+  const footCx = card.widthMm + 14 + 50;
+  const corners = projectPaper({ paper: card, height: 700, tilt: 9, yaw: -6, lookAt: [95, 43] });
+  const img = renderScene({ corners, paper: card, footMm: footLen, footAngleDeg: 4, seed: 51, footOffset: [footCx - card.widthMm / 2, 0], floor: 'light', refStyle: 'blue' });
+  const det = detectCardInImage(img);
+  check('detecta la tarjeta azul oscuro', det.found);
+  if (det.found) {
+    const errs = cornerError(det.corners, corners);
+    check('esquinas refinadas', det.refined && errs.every((e) => e < 1), `${errs.map((e) => e.toFixed(2)).join(', ')} px · ${det.ms.toFixed(1)} ms`);
+  }
+  const cal = computeCalibration(det.found ? det.corners : corners, card, { mode: 'card' });
+  const rect = rectify(img, cal);
+  const auto = measureFloorFoot(rect, cal);
+  check('pie automático junto a la tarjeta oscura', auto.ok && Math.abs(auto.lengthCm - 24.8) < 0.25, auto.ok ? `${auto.lengthCm.toFixed(2)} cm` : 'no detectado');
+}
+
+// ── Escenario 10: tarjeta naranja tumbada (yaw 92°) sobre suelo gris, pie 27,2 cm ──
+{
+  console.log('Escenario 10: tarjeta naranja tumbada (yaw 92°) sobre suelo gris, 27,2 cm');
+  const card = CARD_REF;
+  const footLen = 272;
+  // La tarjeta está girada 92° en la escena: en la foto su lado largo queda horizontal.
+  // Con yaw 92° el conjunto tarjeta+pie (en coordenadas de la tarjeta) aterriza en world ≈ x∈[-180,93], w∈[-3,168].
+  const corners = projectPaper({ paper: card, height: 760, tilt: 10, yaw: 92, lookAt: [-45, 85] });
+  // El pie va pegado al lado largo de la tarjeta (a su derecha en coordenadas de la tarjeta).
+  const off = [card.widthMm / 2 + 14 + 50, 0];
+  const img = renderScene({ corners, paper: card, footMm: footLen, footAngleDeg: 0, seed: 61, footOffset: off, floor: 'gray', refStyle: 'red' });
+  const det = detectCardInImage(img);
+  check('detecta la tarjeta tumbada', det.found);
+  if (det.found) {
+    const errs = cornerError(det.corners, corners);
+    check('esquinas refinadas', det.refined && errs.every((e) => e < 1.2), `${errs.map((e) => e.toFixed(2)).join(', ')} px · ${det.ms.toFixed(1)} ms`);
+  }
+  const cal = computeCalibration(det.found ? det.corners : corners, card, { mode: 'card' });
+  check('orientación deducida (tumbada)', cal.rotated === true, `rotated=${cal.rotated}`);
+  const rect = rectify(img, cal);
+  const auto = measureFloorFoot(rect, cal);
+  check('pie automático con la tarjeta tumbada', auto.ok && Math.abs(auto.lengthCm - 27.2) < 0.25, auto.ok ? `${auto.lengthCm.toFixed(2)} cm` : 'no detectado');
+
+  // Vista previa en directo (cámara a ~600 px de lado mayor): debe encontrarla y ser rápida.
+  const live = downscale(img, 560);
+  const t0 = performance.now();
+  const ldet = detectCardFromPixels(live.data, live.width, live.height, card.heightMm / card.widthMm);
+  const ms = performance.now() - t0;
+  check('detección en vista previa (560 px)', ldet.found, `${ms.toFixed(1)} ms`);
+  if (ldet.found) {
+    const sx = img.width / live.width, sy = img.height / live.height;
+    const lc = ldet.corners.map(([x, y]) => [(x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5]);
+    const errs = cornerError(lc, corners);
+    check('esquinas en vista previa a < 6 px del original', errs.every((e) => e < 6), `${errs.map((e) => e.toFixed(1)).join(', ')} px`);
+  }
+}
+
+// ── Escenario 11: pie cortado por el encuadre junto a la tarjeta → no inventa medida ──
+{
+  console.log('Escenario 11: pie cortado junto a la tarjeta');
+  const card = CARD_REF;
+  const corners = projectPaper({ paper: card, height: 680, tilt: 8, yaw: 3, f: 1000, lookAt: [95, 43] });
+  // Pie desplazado a la derecha: la vista de la tarjeta (hasta ~224 mm) lo corta.
+  const img = renderScene({ corners, paper: card, footMm: 266, footAngleDeg: 0, seed: 71, footOffset: [200, 0], refStyle: 'dni' });
+  const cal = computeCalibration(corners, card, { mode: 'card' });
+  const rect = rectify(img, cal);
+  const auto = measureFloorFoot(rect, cal);
+  check('pie cortado: no da medida automática', auto.ok === false, `ok=${auto.ok}`);
+}
 // ── Marcadores manuales por defecto: 24 cm entre talón y punta ──
 {
   console.log('Marcadores manuales');

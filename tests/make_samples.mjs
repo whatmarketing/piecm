@@ -30,7 +30,39 @@ function projectPaper({ imgW = 1200, imgH = 900, paper = PAPER, height = 850, ti
   return [project(0, 0), project(W, 0), project(W, H), project(0, H)];
 }
 
-function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm = 265, footAngleDeg = 7, seed = 7, footOffset = [0, 0] }) {
+/** Color de la referencia (mm de plano). Estilos: 'paper', 'dni', 'blue', 'red'. */
+function refColorAt(mmx, mmy, W, H, style) {
+  if (mmx < 0 || mmx > W || mmy < 0 || mmy > H) return null;
+  if (style !== 'paper') {
+    const rad = 3.2;
+    const qx = mmx < rad ? rad - mmx : mmx > W - rad ? mmx - (W - rad) : 0;
+    const qy = mmy < rad ? rad - mmy : mmy > H - rad ? mmy - (H - rad) : 0;
+    if (qx > 0 && qy > 0 && qx * qx + qy * qy > rad * rad) return null;
+  }
+  const shade = 0.88 + 12 / 100 * Math.min(1, mmy / H);
+  let r, g, b;
+  if (style === 'dni') {
+    const t = mmy / H;
+    r = 210 - 14 * t; g = 224 - 12 * t; b = 236 - 6 * t;
+    if (mmx > W * 0.52 && mmx < W * 0.86 && mmy > H * 0.12 && mmy < H * 0.30) { r = 190; g = 198; b = 204; }
+    if (mmx > W * 0.60 && mmx < W * 0.78 && mmy > H * 0.40 && mmy < H * 0.50) { r = 182; g = 154; b = 98; }
+    if (mmy > H * 0.66 && mmy < H * 0.71 && mmx > W * 0.10 && mmx < W * 0.90) { r = 54; g = 62; b = 86; }
+    if (mmy > H * 0.75 && mmy < H * 0.78 && mmx > W * 0.10 && mmx < W * 0.72) { r = 88; g = 96; b = 116; }
+  } else if (style === 'blue') {
+    r = 26 + 5 * Math.sin(mmy / 9); g = 54; b = 118 + 8 * Math.sin(mmy / 14);
+    if (mmx > W * 0.14 && mmx < W * 0.86 && mmy > H * 0.70 && mmy < H * 0.78) { r = 196; g = 202; b = 208; }
+  } else if (style === 'red') {
+    r = 196; g = 62 + 8 * Math.sin(mmy / 12); b = 46;
+    if (mmx > W * 0.55 && mmx < W * 0.86 && mmy > H * 0.30 && mmy < H * 0.50) { r = 240; g = 236; b = 226; }
+  } else {
+    r = 242; g = 240; b = 234;
+  }
+  r *= shade; g *= shade; b *= shade;
+  if (Math.min(mmx, W - mmx, mmy, H - mmy) < 0.9) { r *= 0.9; g *= 0.9; b *= 0.9; }
+  return [r, g, b];
+}
+
+function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm = 265, footAngleDeg = 7, seed = 7, footOffset = [0, 0], floor = 'wood', refStyle = 'paper' }) {
   const data = new Uint8ClampedArray(imgW * imgH * 4);
   const rand = rng(seed);
   const W = paper.widthMm, H = paper.heightMm;
@@ -58,17 +90,15 @@ function renderScene({ imgW = 1200, imgH = 900, corners, paper = PAPER, footMm =
       const o = (py * imgW + px) * 4;
       const n = rand() * 16 - 8;
       const vig = 1 - 0.24 * Math.hypot((px - imgW / 2) / imgW, (py - imgH / 2) / imgH);
-      // suelo tipo tarima gris-marrón con vetas suaves
-      let r = (117 + n + 9 * Math.sin(py / 46 + Math.sin(px / 210) * 2)) * vig;
-      let g = (101 + n + 7 * Math.sin(px / 140)) * vig;
-      let b = (83 + n) * vig;
+      // suelo: tarima gris-marrón con vetas suaves ('wood'), gris liso ('gray') o claro ('light')
+      let r, g, b;
+      if (floor === 'gray') { r = 152 + n; g = 153 + n; b = 154 + n; }
+      else if (floor === 'light') { r = 196 + n + 5 * Math.sin(py / 70); g = 192 + n; b = 184 + n; }
+      else { r = 117 + n + 9 * Math.sin(py / 46 + Math.sin(px / 210) * 2); g = 101 + n + 7 * Math.sin(px / 140); b = 83 + n; }
+      r *= vig; g *= vig; b *= vig;
       const [mmx, mmy] = applyH(Hmm, px + 0.5, py + 0.5);
-      const onRef = mmx >= 0 && mmx <= W && mmy >= 0 && mmy <= H;
-      if (onRef) {
-        const shade = 0.88 + 0.12 * Math.min(1, mmy / H);
-        r = 242 * shade; g = 240 * shade; b = 234 * shade;
-        if (Math.min(mmx, W - mmx, mmy, H - mmy) < 0.9) { r *= 0.9; g *= 0.9; b *= 0.9; }
-      }
+      const rc = refColorAt(mmx, mmy, W, H, refStyle);
+      if (rc) { r = rc[0]; g = rc[1]; b = rc[2]; }
       // El pie puede estar encima de la referencia o en el suelo, a su lado.
       if (inFootShadow(mmx, mmy)) { r *= 0.74; g *= 0.74; b *= 0.76; }
       if (inFoot(mmx, mmy)) {
@@ -137,13 +167,22 @@ function writePng(path, img) {
   writePng(join(here, 'sample-a4-landscape.png'), img);
 }
 
-// Muestra 3: sin folio — tarjeta/DNI en el suelo con el pie al lado (26,6 cm)
+// Muestra 3: sin folio — DNI 3.0 en el suelo con el pie al lado (26,6 cm)
 {
   const card = CARD_REF;
   const footCx = card.widthMm + 14 + 50;
   const corners = projectPaper({ paper: card, height: 680, tilt: 8, yaw: 3, lookAt: [95, 43] });
-  const img = renderScene({ corners, paper: card, footMm: 266, footAngleDeg: 7, seed: 31, footOffset: [footCx - card.widthMm / 2, 0] });
+  const img = renderScene({ corners, paper: card, footMm: 266, footAngleDeg: 7, seed: 31, footOffset: [footCx - card.widthMm / 2, 0], refStyle: 'dni' });
   writePng(join(here, 'sample-card.png'), img);
+}
+
+// Muestra 3b: sin folio — tarjeta bancaria azul oscuro sobre suelo claro (24,8 cm)
+{
+  const card = CARD_REF;
+  const footCx = card.widthMm + 14 + 50;
+  const corners = projectPaper({ paper: card, height: 700, tilt: 9, yaw: -6, lookAt: [95, 43] });
+  const img = renderScene({ corners, paper: card, footMm: 248, footAngleDeg: 4, seed: 51, footOffset: [footCx - card.widthMm / 2, 0], floor: 'light', refStyle: 'blue' });
+  writePng(join(here, 'sample-card-blue.png'), img);
 }
 
 // Muestra 4: folio A4 con el pie al lado (sin pisar el papel), 27,0 cm
