@@ -1,5 +1,7 @@
 # PieCm — mide tu talla de pie con la cámara del móvil
 
+**Publicada en GitHub Pages: https://whatmarketing.github.io/piecm/** · Código: https://github.com/whatmarketing/piecm
+
 Web app (PWA, sin dependencias ni backend) que mide la longitud del pie en **centímetros reales** con la cámara del móvil y devuelve la talla según una guía en cm. Sirve con folio, **sin folio** (una tarjeta o el DNI junto al pie) o a partir de **un zapato que ya te va bien**.
 
 ```
@@ -41,7 +43,7 @@ bun serve.js            # http://localhost:4173  (o: PORT=8080 bun serve.js)
 # alternativas: python -m http.server 4173   |   npx serve -l 4173
 ```
 
-En el ordenador se puede probar todo el flujo con **«Usar una foto»** (no requiere cámara). Para probar la cámara desde el móvil en la misma red hace falta HTTPS (por ejemplo, publicando la carpeta en GitHub Pages, Netlify, Cloudflare Pages o Vercel: es estática, sin build ni servidor).
+En el ordenador se puede probar todo el flujo con **«Usar una foto»** (no requiere cámara). En el móvil, abre **https://whatmarketing.github.io/piecm/** (HTTPS: la cámara del navegador solo funciona en HTTPS o localhost). La rama `main` se publica sola en GitHub Pages con cada `git push`.
 
 ### En el móvil
 
