@@ -133,13 +133,13 @@ function syncReferenceUI() {
   els.cardHint.hidden = !state.useCard;
   els.presetNote.textContent = (PAPER_PRESETS[state.presetId] || PAPER_PRESETS.a4).note;
   els.modeNote.textContent = state.useCard ? 'Sin folio · tarjeta 54 × 85,6 mm' : (state.beside ? 'Folio con el pie al lado' : 'Folio de papel');
-  els.placementNote.textContent = state.beside ? 'Pie en el suelo, junto al folio' : 'Pie encima del folio';
+  els.placementNote.textContent = state.beside ? 'Pie en el suelo, junto al folio (donde quieras)' : 'Pie encima del folio';
   els.guideTag.textContent = state.useCard ? 'DNI o tarjeta' : `Folio ${ref.name}`;
   els.camGuide.classList.toggle('guide--small', state.useCard);
   els.camGuide.style.aspectRatio = `${ref.widthMm} / ${ref.heightMm}`;
   els.camHint.textContent = state.useCard
-    ? 'Encuadra el DNI junto al pie'
-    : `Coloca el folio ${ref.name} vertical dentro de la guía`;
+    ? 'Encuadra el DNI y el pie juntos: se detectan solos'
+    : (state.beside ? `Encuadra el folio ${ref.name} y el pie juntos` : `Coloca el folio ${ref.name} vertical dentro de la guía`);
   els.measureBackLabel.textContent = state.useCard ? 'Ajustar tarjeta' : 'Ajustar folio';
   els.rotatePaperLabel.textContent = state.useCard ? 'Girar 90°' : 'Girar folio 90°';
   if (!state.useCard) stopLiveDetect();
@@ -523,25 +523,27 @@ function acceptSource(canvas, w, h) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const data = ctx.getImageData(0, 0, w, h);
   state.source = { canvas, data, w, h };
+  const fromCam = state.screen === 'camera';
   if (state.useCard) {
-    // Detección de la tarjeta/DNI por líneas de su contorno + elección del candidato
-    // coherente con el pie que hay a su lado (así no se confunde con un folio u otro objeto).
+    // Detección de la tarjeta/DNI: contornos (bordes, Otsu, crominancia y fondo local) y
+    // elección del candidato cuyo pie/plantilla junto a ella mide 11–38 cm.
     const det = detectCardQuad(canvas, w, h, data);
     const pick = det.found ? chooseCardCandidate(data, det.candidates) : null;
     if (pick && pick.found) {
       const cand = pick.candidate;
       const corners = cand.corners.map((p) => [p[0], p[1]]);
-      const fromCam = state.screen === 'camera';
       state.corners = corners;
       state.detectFound = true;
       state.rotateExplicit = null;
-      if (cand.confidence === 'alta' && pick.verified) {
-        // Flujo ágil: tarjeta detectada con seguridad y pie medido solo → directo a medir.
+      if (pick.verified) {
+        // Flujo ágil: tarjeta detectada y pie medido solos → directo a medir.
         try {
           applyCalibration(undefined, { keepMarkers: false });
-          showScreen('measure', { replace: fromCam });
-          toast('Tarjeta detectada');
-          return;
+          if (state.measure) {
+            showScreen('measure', { replace: fromCam });
+            toast('DNI detectado y pie medido');
+            return;
+          }
         } catch (err) {
           console.warn('La medición directa falló; se abre el ajuste', err);
         }
@@ -551,6 +553,25 @@ function acceptSource(canvas, w, h) {
     }
     // Sin tarjeta fiable: ajuste manual con un cuadrilátero inicial (y aviso).
     enterAdjust({ det: { found: false, corners: defaultQuadFor(CARD_REF, w, h), confidence: 'none' } });
+    return;
+  }
+  // Folio (pie encima o al lado): si se detecta, se intenta medir el pie directamente.
+  const det = detectPaperQuad(canvas, w, h, data);
+  if (det.found) {
+    state.corners = det.corners.map((p) => [p[0], p[1]]);
+    state.detectFound = true;
+    state.rotateExplicit = null;
+    try {
+      applyCalibration(undefined, { keepMarkers: false });
+      if (state.measure) {
+        showScreen('measure', { replace: fromCam });
+        toast('Folio y pie detectados');
+        return;
+      }
+    } catch (err) {
+      console.warn('La medición directa falló; se abre el ajuste', err);
+    }
+    enterAdjust({ det });
     return;
   }
   enterAdjust({ autoDetect: true });
@@ -608,7 +629,12 @@ function detectReference(src) {
   const ref = reference();
   if (state.useCard) {
     const det = detectCardQuad(src.canvas, src.w, src.h, src.data);
-    if (det.found) return det;
+    if (det.found) {
+      const pick = chooseCardCandidate(src.data, det.candidates);
+      if (pick && pick.found) {
+        return { found: true, corners: pick.candidate.corners, confidence: pick.candidate.confidence };
+      }
+    }
     return { found: false, corners: defaultQuadFor(ref, src.w, src.h), confidence: 'none' };
   }
   return detectPaperQuad(src.canvas, src.w, src.h, src.data);
@@ -823,6 +849,10 @@ function drawRuler(ctx, cal) {
   const accent = '#e85d31';
   const mono = 'ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace';
   ctx.save();
+  // El lienzo se muestra escalado al ancho del móvil: los textos y trazos de la regla se
+  // dimensionan con k (px de lienzo ~ 115 px visibles) para que sean legibles tanto en la
+  // vista del folio como en la vista dinámica de toda la foto.
+  const k = Math.max(S, outW / 115, outH / 115);
 
   if (mode === 'on') {
     // Cuadrícula de centímetros dentro del folio.
@@ -839,95 +869,102 @@ function drawRuler(ctx, cal) {
     }
     // Borde del folio.
     ctx.strokeStyle = 'rgba(12,18,14,.32)';
-    ctx.lineWidth = Math.max(1.5, 0.35 * S);
+    ctx.lineWidth = Math.max(1.5, 0.14 * k);
     ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-  } else {
-    // Vista ampliada (tarjeta o pie al lado del folio): cuadrícula clara en todo el encuadre.
-    ctx.lineWidth = 1;
-    const gx = Math.ceil(vx0 / 10) * 10;
-    const gy = Math.ceil(vy0 / 10) * 10;
-    for (let mm = gx; mm <= vx0 + vw; mm += 10) {
-      const x = Math.round((mm - vx0) * S) + 0.5;
-      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.07)';
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, outH); ctx.stroke();
-    }
-    for (let mm = gy; mm <= vy0 + vh; mm += 10) {
-      const y = Math.round((mm - vy0) * S) + 0.5;
-      ctx.strokeStyle = mm % 50 === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.07)';
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(outW, y); ctx.stroke();
-    }
-    // Contorno de la referencia.
+    // Regla vertical en centímetros (0 = borde superior del folio).
+    const rx = x0 - 2.4 * k;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = Math.max(1.6, 0.4 * S);
-    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-    // Etiqueta de la referencia debajo de su esquina inferior izquierda.
-    const label = `${state.useCard ? 'Tarjeta/DNI' : `Folio ${reference().name}`} · ${String(refW).replace('.', ',')} × ${String(refH).replace('.', ',')} mm`;
-    const fontPx = Math.round(2.9 * S);
-    ctx.font = `700 ${fontPx}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    const tw = ctx.measureText(label).width;
-    const lx = clamp(x0, 4 * S, outW - tw - 5.5 * S);
-    const ly = Math.min(outH - 8 * S, y1 + 4.5 * S);
-    ctx.fillStyle = 'rgba(11,13,12,.84)';
-    if (typeof ctx.roundRect === 'function') {
-      ctx.beginPath(); ctx.roundRect(lx - 1.6 * S, ly, tw + 3.2 * S, 5.6 * S, 2.2 * S); ctx.fill();
-    } else {
-      ctx.fillRect(lx - 1.6 * S, ly, tw + 3.2 * S, 5.6 * S);
-    }
-    ctx.fillStyle = '#ff9a78';
-    ctx.fillText(label, lx, ly + 2.9 * S);
-  }
-
-  // Regla vertical en centímetros (0 = borde superior de la referencia en la ortofoto).
-  ctx.strokeStyle = accent;
-  ctx.font = `700 ${Math.round(3.05 * S)}px ${mono}`;
-  ctx.textBaseline = 'middle';
-  if (mode === 'on') {
-    const rx = x0 - 3 * S;
-    ctx.lineWidth = Math.max(1.5, 0.35 * S);
+    ctx.lineWidth = Math.max(1.5, 0.15 * k);
     ctx.beginPath(); ctx.moveTo(rx, y0); ctx.lineTo(rx, y1); ctx.stroke();
     ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.font = `700 ${Math.round(k * 1.9)}px ${mono}`;
     for (let mm = 0; mm <= refH; mm += 10) {
       const y = y0 + mm * S;
       const major = mm % 50 === 0;
-      ctx.lineWidth = major ? Math.max(1.6, 0.4 * S) : Math.max(1, 0.25 * S);
-      ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx - (major ? 4 : 2.2) * S, y); ctx.stroke();
+      ctx.lineWidth = major ? Math.max(1.6, 0.18 * k) : Math.max(1, 0.1 * k);
+      ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx - (major ? 3 : 1.7) * k, y); ctx.stroke();
       if (major) {
         ctx.fillStyle = accent;
-        ctx.fillText(String(mm / 10), rx - 4.8 * S, y + 0.5);
+        ctx.fillText(String(mm / 10), rx - 3.6 * k, y + 0.3);
       }
     }
     ctx.textAlign = 'center';
     ctx.fillStyle = accent;
-    ctx.font = `700 ${Math.round(2.6 * S)}px ${mono}`;
-    ctx.fillText('cm', rx - 2.2 * S, y0 - 8 * S);
-  } else {
-    // En la vista ampliada la regla va en el borde izquierdo y los números hacia dentro.
-    const rx = 2 * S;
-    ctx.lineWidth = Math.max(1.5, 0.32 * S);
-    ctx.beginPath(); ctx.moveTo(rx, 0); ctx.lineTo(rx, outH); ctx.stroke();
-    ctx.textAlign = 'left';
-    const mm0 = Math.ceil(vy0 / 10) * 10;
-    for (let mm = mm0; mm <= vy0 + vh; mm += 10) {
-      const y = (mm - vy0) * S;
-      const major = mm % 50 === 0;
-      ctx.lineWidth = major ? Math.max(1.6, 0.38 * S) : Math.max(1, 0.24 * S);
-      ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx + (major ? 4.5 : 2.4) * S, y); ctx.stroke();
-      if (major) {
-        const txt = String(mm / 10).replace('-', '−');
-        const tw = ctx.measureText(txt).width;
-        ctx.fillStyle = 'rgba(11,13,12,.72)';
-        ctx.fillRect(rx + 5 * S, y - 2.1 * S, tw + 1.6 * S, 4.2 * S);
-        ctx.fillStyle = '#ff9a78';
-        ctx.fillText(txt, rx + 5.8 * S, y + 0.4);
-      }
-    }
-    ctx.fillStyle = accent;
-    ctx.font = `700 ${Math.round(2.6 * S)}px ${mono}`;
-    const topY = clamp((mm0 - vy0) * S - 4 * S, 4 * S, outH - 4 * S);
-    ctx.fillText('cm', rx + 5.8 * S, topY);
+    ctx.font = `700 ${Math.round(k * 1.8)}px ${mono}`;
+    ctx.fillText('cm', rx - 1.6 * k, y0 - 3.2 * k);
+    ctx.restore();
+    return;
   }
+
+  // Vista de suelo (tarjeta/DNI o pie al lado del folio): puede abarcar toda la foto
+  // (vista dinámica, ~1 m). La retícula se aclara si la vista es grande.
+  const big = Math.max(vw, vh) > 420;
+  const step = big ? 50 : 10;
+  ctx.lineWidth = Math.max(1, 0.1 * k);
+  const gx = Math.ceil(vx0 / step) * step;
+  const gy = Math.ceil(vy0 / step) * step;
+  for (let mm = gx; mm <= vx0 + vw; mm += step) {
+    const x = Math.round((mm - vx0) * S) + 0.5;
+    ctx.strokeStyle = mm % (step * 2) === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.08)';
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, outH); ctx.stroke();
+  }
+  for (let mm = gy; mm <= vy0 + vh; mm += step) {
+    const y = Math.round((mm - vy0) * S) + 0.5;
+    ctx.strokeStyle = mm % (step * 2) === 0 ? 'rgba(240,238,230,.2)' : 'rgba(240,238,230,.08)';
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(outW, y); ctx.stroke();
+  }
+  // Contorno de la referencia.
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = Math.max(2, 0.28 * k);
+  ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  // Etiqueta de la referencia debajo de su esquina inferior izquierda.
+  const label = `${state.useCard ? 'Tarjeta/DNI' : `Folio ${reference().name}`} · ${String(refW).replace('.', ',')} × ${String(refH).replace('.', ',')} mm`;
+  const fontPx = Math.round(k * 2.45);
+  ctx.font = `700 ${fontPx}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const tw = ctx.measureText(label).width;
+  const pad = 1.4 * k;
+  const lx = clamp(x0, 3 * k, outW - tw - pad * 2 - 3 * k);
+  const ly = Math.min(outH - 7 * k, y1 + 2.2 * k);
+  ctx.fillStyle = 'rgba(11,13,12,.86)';
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath(); ctx.roundRect(lx - pad, ly, tw + pad * 2, 5.1 * k, 1.8 * k); ctx.fill();
+  } else {
+    ctx.fillRect(lx - pad, ly, tw + pad * 2, 5.1 * k);
+  }
+  ctx.fillStyle = '#ff9a78';
+  ctx.fillText(label, lx, ly + 2.55 * k);
+
+  // Regla vertical en cm en el borde izquierdo, números hacia dentro.
+  const rx = 2.2 * k;
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = Math.max(1.5, 0.16 * k);
+  ctx.beginPath(); ctx.moveTo(rx, 0); ctx.lineTo(rx, outH); ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = `700 ${Math.round(k * 1.9)}px ${mono}`;
+  const tickStep = big ? 20 : 10;
+  const labelStep = vh > 650 ? 100 : 50;
+  const mm0 = Math.ceil(vy0 / tickStep) * tickStep;
+  for (let mm = mm0; mm <= vy0 + vh; mm += tickStep) {
+    const y = (mm - vy0) * S;
+    const major = mm % labelStep === 0;
+    ctx.lineWidth = major ? Math.max(1.6, 0.2 * k) : Math.max(1, 0.1 * k);
+    ctx.beginPath(); ctx.moveTo(rx, y); ctx.lineTo(rx + (major ? 3.2 : 1.7) * k, y); ctx.stroke();
+    if (major) {
+      const txt = String(Math.round(mm / 10)).replace('-', '−');
+      const tw2 = ctx.measureText(txt).width;
+      ctx.fillStyle = 'rgba(11,13,12,.78)';
+      ctx.fillRect(rx + 3.7 * k, y - 1.5 * k, tw2 + 1.3 * k, 3.0 * k);
+      ctx.fillStyle = '#ff9a78';
+      ctx.fillText(txt, rx + 4.3 * k, y + 0.2 * k);
+    }
+  }
+  ctx.fillStyle = accent;
+  ctx.font = `700 ${Math.round(k * 1.8)}px ${mono}`;
+  const topY = clamp((mm0 - vy0) * S - 2.6 * k, 3.4 * k, outH - 3.4 * k);
+  ctx.fillText('cm', rx + 4.3 * k, topY);
   ctx.restore();
 }
 
@@ -1027,7 +1064,9 @@ function renderMeasure() {
 }
 
 function applyCalibration(rotate, { keepMarkers = false } = {}) {
-  const cal = computeCalibration(state.corners, reference(), { rotate, mode: placementMode() });
+  const cal = computeCalibration(state.corners, reference(), {
+    rotate, mode: placementMode(), imgW: state.source.w, imgH: state.source.h,
+  });
   const rect = rectify(state.source.data, cal);
   // Segmentación automática del pie: sobre el folio, o en el suelo junto a la referencia.
   const m = cal.mode === 'on' ? measureFoot(rect, cal) : measureFloorFoot(rect, cal);

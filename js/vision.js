@@ -1,6 +1,6 @@
 // Visión: detección del folio, rectificación a ortofoto métrica y medición del pie.
 import {
-  homography, warp, convexHull, polygonArea, orderQuad, isConvexQuad,
+  homography, applyH, warp, convexHull, polygonArea, orderQuad, isConvexQuad,
   fitLine, intersectLines, dist,
 } from './geometry.js';
 
@@ -688,9 +688,10 @@ function evaluateCardQuad(q, ctx) {
   let ccx = 0, ccy = 0;
   for (const p of q) { ccx += p[0]; ccy += p[1]; }
   ccx /= 4; ccy /= 4;
-  // Muestreo pegado al borde (2–4 px en un lado de 45 px): más adentro aparece el texto
-  // o la banda MRZ del DNI, que invertiría la dirección de color esperada del lado.
-  const offs = [0.045, 0.07, 0.095];
+  // Interior: pegado al borde (≈1–2 mm) para no coger texto/bandas internas.
+  // Exterior: un poco más lejos (2,5–5 mm) para salir del desenfoque del borde y ver suelo puro.
+  const offsIn = [0.012, 0.022, 0.034];
+  const offsOut = [0.05, 0.075, 0.1];
   const inC = [], outC = [], con = [];
   for (let i = 0; i < 4; i++) {
     const a = q[i], b = q[(i + 1) % 4];
@@ -705,10 +706,12 @@ function evaluateCardQuad(q, ctx) {
       const t = 0.16 + (j / 6) * 0.68;
       const px = a[0] + ex * t, py = a[1] + ey * t;
       let sr = 0, sg = 0, sb = 0, tr = 0, tg = 0, tb = 0;
-      for (const f of offs) {
+      for (const f of offsIn) {
         const ci = sampleRGB(data, w, h, px + nx * S * f, py + ny * S * f);
-        const co = sampleRGB(data, w, h, px - nx * S * f, py - ny * S * f);
         sr += ci[0]; sg += ci[1]; sb += ci[2];
+      }
+      for (const f of offsOut) {
+        const co = sampleRGB(data, w, h, px - nx * S * f, py - ny * S * f);
         tr += co[0]; tg += co[1]; tb += co[2];
       }
       sr /= 3; sg /= 3; sb /= 3; tr /= 3; tg /= 3; tb /= 3;
@@ -745,10 +748,24 @@ function evaluateCardQuad(q, ctx) {
     - 0.9 * Math.max(0, oppRatio - 0.12) + 0.3 * areaN;
   const confidence = mean >= 0.72 && supMin >= 0.3 && okSides >= 3 && dev <= 0.2
     && contrast >= 15 && floorAgree >= 3 ? 'alta' : 'media';
-  // Dirección de color esperada fuera→dentro en cada lado (para refinar el borde por
-  // gradiente sin que el texto, la foto o la banda MRZ del DNI lo confundan).
-  const sideDirs = inC.map((c, i) => {
-    const dr = c[0] - outC[i][0], dg = c[1] - outC[i][1], db = c[2] - outC[i][2];
+  // Color base de la tarjeta: mediana de una rejilla interior (así una banda de cabecera,
+  // el texto o la foto junto a un lado no invierten la dirección de color esperada).
+  const baseR = [], baseG = [], baseB = [];
+  for (let gy = 1; gy <= 6; gy++) {
+    for (let gx = 1; gx <= 6; gx++) {
+      const u = 0.15 + (gx / 7) * 0.7, v = 0.15 + (gy / 7) * 0.7;
+      const x = (1 - u) * (1 - v) * q[0][0] + u * (1 - v) * q[1][0] + u * v * q[2][0] + (1 - u) * v * q[3][0];
+      const y = (1 - u) * (1 - v) * q[0][1] + u * (1 - v) * q[1][1] + u * v * q[2][1] + (1 - u) * v * q[3][1];
+      const cc = sampleRGB(data, w, h, x, y);
+      baseR.push(cc[0]); baseG.push(cc[1]); baseB.push(cc[2]);
+    }
+  }
+  const medCh = (arr) => { arr.sort((a, b) => a - b); return arr[arr.length >> 1]; };
+  const baseC = [medCh(baseR), medCh(baseG), medCh(baseB)];
+  // Dirección de color esperada fuera→dentro en cada lado (color base de la tarjeta menos
+  // el color del suelo en ese lado).
+  const sideDirs = outC.map((oc) => {
+    const dr = baseC[0] - oc[0], dg = baseC[1] - oc[1], db = baseC[2] - oc[2];
     const m = Math.hypot(dr, dg, db) || 1;
     return [dr / m, dg / m, db / m];
   });
@@ -762,13 +779,594 @@ function mergeCandidate(list, c) {
   for (let i = 0; i < list.length; i++) {
     const o = list[i];
     let close = 0;
-    for (let k = 0; k < 4; k++) if (dist(c.quad[k], o.quad[k]) < 4) close++;
-    if (close >= 3) {
+    for (let k = 0; k < 4; k++) if (dist(c.quad[k], o.quad[k]) < 2.2) close++;
+    if (close === 4) {
       if (c.score > o.score) list[i] = c;
       return;
     }
   }
   list.push(c);
+}
+
+// ───────── Detección por contornos (estilo escáner de documentos) ─────────
+// Los escáneres de documentos (jscanify, microG DocumentEdges, ClearScan, ImageToolbox)
+// siguen el mismo esquema: bordes/umbrales → cierre morfológico → contornos → envolvente
+// convexa → approxPolyDP (Douglas–Peucker) → validar cuadrilátero. Aquí se implementa en
+// JS puro y se añaden máscaras de color (Otsu, saturación, adaptativa) y la validación
+// propia de una tarjeta (proporción ID-1, contraste, soporte de borde y coherencia del pie).
+
+/** Etiqueta componentes conexas (4-vecindad) de una máscara binaria. */
+function labelMaskComponents(mask, w, h) {
+  const n = w * h;
+  const label = new Int32Array(n);
+  const stack = new Int32Array(n);
+  const comps = [];
+  let next = 0;
+  for (let s = 0; s < n; s++) {
+    if (!mask[s] || label[s]) continue;
+    next++;
+    let sp = 0;
+    stack[sp++] = s;
+    label[s] = next;
+    let area = 0, minX = w, maxX = 0, minY = h, maxY = 0, border = 0;
+    while (sp) {
+      const q = stack[--sp];
+      area++;
+      const x = q % w, y = (q / w) | 0;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) border++;
+      if (x > 0 && mask[q - 1] && !label[q - 1]) { label[q - 1] = next; stack[sp++] = q - 1; }
+      if (x < w - 1 && mask[q + 1] && !label[q + 1]) { label[q + 1] = next; stack[sp++] = q + 1; }
+      if (y > 0 && mask[q - w] && !label[q - w]) { label[q - w] = next; stack[sp++] = q - w; }
+      if (y < h - 1 && mask[q + w] && !label[q + w]) { label[q + w] = next; stack[sp++] = q + w; }
+    }
+    comps.push({ id: next, area, minX, maxX, minY, maxY, border });
+  }
+  return { label, comps };
+}
+
+/** Distancia de un punto al contorno de un cuadrilátero (mínimo a sus 4 lados). */
+function distToQuad(q, p) {
+  let best = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const l2 = ex * ex + ey * ey || 1;
+    let t = ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / l2;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const dx = p[0] - (a[0] + ex * t), dy = p[1] - (a[1] + ey * t);
+    const d = dx * dx + dy * dy;
+    if (d < best) best = d;
+  }
+  return Math.sqrt(best);
+}
+
+/**
+ * Trazado de contorno exterior (Moore-neighbor) de una componente rellena en una máscara
+ * local `m` (cw×ch). Devuelve la polilínea cerrada ordenada en coordenadas de la imagen
+ * (desplazada por offX/offY) o null si no se cierra.
+ */
+function traceContour(m, cw, ch, offX, offY) {
+  let sx = -1, sy = -1;
+  outer: for (let y = 0; y < ch; y++) {
+    const row = y * cw;
+    for (let x = 0; x < cw; x++) if (m[row + x]) { sx = x; sy = y; break outer; }
+  }
+  if (sx < 0) return null;
+  const inC = (x, y) => x >= 0 && x < cw && y >= 0 && y < ch && m[y * cw + x] === 1;
+  const dirs = [[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1]]; // W NW N NE E SE S SW
+  const pts = [];
+  let cx = sx, cy = sy;
+  let bx = sx - 1, by = sy; // vecino de partida (oeste; no pertenece a la componente)
+  const guard = Math.min(400000, 12 * (cw + ch) * Math.max(1, Math.round(Math.sqrt(cw * ch) / 10 + 1)) + 400);
+  for (let iter = 0; iter < guard; iter++) {
+    pts.push([cx + offX, cy + offY]);
+    let di = 0;
+    for (let k = 0; k < 8; k++) if (dirs[k][0] === bx - cx && dirs[k][1] === by - cy) { di = k; break; }
+    let px = bx, py = by, nx = 0, ny = 0, found = false;
+    for (let s = 1; s <= 8; s++) {
+      const k = (di + s) & 7;
+      const tx = cx + dirs[k][0], ty = cy + dirs[k][1];
+      if (inC(tx, ty)) { nx = tx; ny = ty; found = true; break; }
+      px = tx; py = ty;
+    }
+    if (!found) return null;
+    bx = px; by = py;
+    cx = nx; cy = ny;
+    if (cx === sx && cy === sy) return pts.length >= 8 ? pts : null;
+  }
+  return null;
+}
+
+/**
+ * approxPolyDP sobre una polilínea cerrada de contorno (OpenCV: approxPolyDP con varios
+ * épsilon y reajuste de lados): devuelve el cuadrilátero convexo o null. Un bulto o un
+ * objeto pegado a la tarjeta produce 5+ vértices o una desviación grande → se descarta.
+ */
+function quadFromClosedContour(pts, perim) {
+  const m = pts.length;
+  if (m < 8 || !(perim > 0)) return null;
+  // extremos aproximados del contorno (dos pasadas O(m))
+  let a = 0, far = -1;
+  for (let i = 0; i < m; i++) {
+    const d = (pts[i][0] - pts[0][0]) ** 2 + (pts[i][1] - pts[0][1]) ** 2;
+    if (d > far) { far = d; a = i; }
+  }
+  let b = 0; far = -1;
+  for (let i = 0; i < m; i++) {
+    const d = (pts[i][0] - pts[a][0]) ** 2 + (pts[i][1] - pts[a][1]) ** 2;
+    if (d > far) { far = d; b = i; }
+  }
+  const chainAB = [];
+  for (let i = a; ; i = (i + 1) % m) { chainAB.push(pts[i]); if (i === b) break; }
+  const chainBA = [];
+  for (let i = b; ; i = (i + 1) % m) { chainBA.push(pts[i]); if (i === a) break; }
+  for (const epsF of [0.012, 0.018, 0.025, 0.035, 0.05]) {
+    const eps = epsF * perim;
+    const i1 = dpIndices(chainAB, eps);
+    const i2 = dpIndices(chainBA, eps);
+    if ((i1.length - 1) + (i2.length - 1) !== 4) continue;
+    const arcs = [];
+    for (let k = 0; k < i1.length - 1; k++) arcs.push(chainAB.slice(i1[k], i1[k + 1] + 1));
+    for (let k = 0; k < i2.length - 1; k++) arcs.push(chainBA.slice(i2[k], i2[k + 1] + 1));
+    if (arcs.length !== 4) continue;
+    const lines = [];
+    let ok = true;
+    for (const arc of arcs) {
+      if (arc.length < 2) { ok = false; break; }
+      lines.push(fitLine(arc));
+    }
+    if (!ok) continue;
+    const corners = [];
+    for (let k = 0; k < 4; k++) {
+      const p = intersectLines(lines[(k + 3) % 4], lines[k]);
+      if (!p || !isFinite(p[0]) || !isFinite(p[1])) { ok = false; break; }
+      corners.push(p);
+    }
+    if (!ok) continue;
+    const ord = orderQuad(corners);
+    if (!isConvexQuad(ord)) continue;
+    return { quad: ord, epsF };
+  }
+  return null;
+}
+
+/**
+ * Todo lo encerrado por una máscara de barrera (bordes): flood desde el borde de la imagen
+ * a través de píxeles que no son barrera; lo no alcanzado (barrera + interiores) es el
+ * relleno. Para separar la tarjeta de una red de juntas de suelo que toque su contorno se
+ * erosiona después el relleno (las uniones finas se rompen) y se etiquetan los núcleos.
+ */
+function fillEnclosed(barrier, w, h) {
+  const n = w * h;
+  const outside = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  let sp = 0;
+  const push = (q) => { if (!barrier[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; } };
+  for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+  while (sp) {
+    const q = stack[--sp];
+    const x = q % w, y = (q / w) | 0;
+    if (x > 0) push(q - 1);
+    if (x < w - 1) push(q + 1);
+    if (y > 0) push(q - w);
+    if (y < h - 1) push(q + w);
+  }
+  const filled = new Uint8Array(n);
+  let count = 0;
+  for (let q = 0; q < n; q++) if (!outside[q]) { filled[q] = 1; count++; }
+  return count ? filled : null;
+}
+
+/** Desplaza los 4 lados de un cuadrilátero hacia fuera `off` px (compensa la banda de borde). */
+function offsetQuad(q, off) {
+  const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4;
+  const cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+  const lines = [];
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const L = Math.hypot(ex, ey) || 1;
+    let nx = ey / L, ny = -ex / L;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if ((mx - cx) * nx + (my - cy) * ny < 0) { nx = -nx; ny = -ny; }
+    lines.push({ cx: mx + nx * off, cy: my + ny * off, dx: ex, dy: ey });
+  }
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const p = intersectLines(lines[(i + 3) % 4], lines[i]);
+    if (!p || !isFinite(p[0]) || !isFinite(p[1])) return q;
+    out.push(p);
+  }
+  return isConvexQuad(out) ? orderQuad(out) : q;
+}
+
+/**
+ * Umbral de Otsu sobre un histograma de 256 bin. Cuando una clase es muy minoritaria
+ * (DNI en un encuadre lleno de suelo) la varianza entre clases es casi plana en todo el
+ * hueco entre ambas: se elige el centro de esa meseta en vez del primer punto (así el
+ * umbral separa de verdad tarjeta y suelo).
+ */
+function otsuThreshold(hist, total) {
+  let sumAll = 0;
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i];
+  let sumB = 0, wB = 0, bestVar = -1;
+  const vars = new Float64Array(256);
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (!wB) { vars[t] = -1; continue; }
+    const wF = total - wB;
+    if (!wF) { vars[t] = -1; continue; }
+    sumB += t * hist[t];
+    const mB = sumB / wB, mF = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    vars[t] = between;
+    if (between > bestVar) bestVar = between;
+  }
+  if (bestVar <= 0) return 127;
+  const limit = bestVar * 0.99;
+  let lo = 0, hi = 255;
+  for (let t = 0; t < 256; t++) if (vars[t] >= limit) { lo = t; break; }
+  for (let t = 255; t >= 0; t--) if (vars[t] >= limit) { hi = t; break; }
+  return Math.round((lo + hi) / 2);
+}
+
+/**
+ * Componente etiquetada → cuadrilátero: se recorta su bbox, se rellenan los huecos, se
+ * traza el contorno exterior y se aproxima con approxPolyDP. Se rechaza si el contorno no
+ * se parece al cuadrilátero (bultos, objetos pegados) o si la compacidad no encaja.
+ * Devuelve { quad, fill, rms } o null.
+ */
+function quadFromLabelComponent(label, c, w, h, outset = 0, grow = 0) {
+  const pad = grow + 1;
+  const bx0 = Math.max(0, c.minX - pad), bx1 = Math.min(w - 1, c.maxX + pad);
+  const by0 = Math.max(0, c.minY - pad), by1 = Math.min(h - 1, c.maxY + pad);
+  const cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
+  let m = new Uint8Array(cw * ch);
+  for (let y = by0; y <= by1; y++) {
+    const qrow = y * w + bx0, lrow = (y - by0) * cw;
+    for (let x = 0; x < cw; x++) if (label[qrow + x] === c.id) m[lrow + x] = 1;
+  }
+  // Núcleo erosionado → se dilata de nuevo (solo esta componente) para recuperar el tamaño
+  if (grow > 0) m = boxOp(m, cw, ch, grow, true);
+  // Relleno de huecos (texto, foto, chip del DNI): flood desde el borde del recorte
+  const outside = new Uint8Array(cw * ch);
+  const st = new Int32Array(cw * ch);
+  let sp = 0;
+  const push = (q) => { if (!m[q] && !outside[q]) { outside[q] = 1; st[sp++] = q; } };
+  for (let x = 0; x < cw; x++) { push(x); push((ch - 1) * cw + x); }
+  for (let y = 0; y < ch; y++) { push(y * cw); push(y * cw + cw - 1); }
+  while (sp) {
+    const q = st[--sp];
+    const x = q % cw, y = (q / cw) | 0;
+    if (x > 0) push(q - 1);
+    if (x < cw - 1) push(q + 1);
+    if (y > 0) push(q - cw);
+    if (y < ch - 1) push(q + cw);
+  }
+  let filled = 0;
+  for (let q = 0; q < cw * ch; q++) if (!outside[q]) { m[q] = 1; filled++; }
+  if (filled < 20) return null;
+  const contour = traceContour(m, cw, ch, bx0, by0);
+  if (!contour) return null;
+  const ca = polygonArea(contour);
+  if (Math.abs(ca - filled) > 0.2 * filled + 8) return null; // trazado incoherente
+  let perim = 0;
+  for (let i = 0; i < contour.length; i++) {
+    const a = contour[i], b = contour[(i + 1) % contour.length];
+    perim += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  const r = quadFromClosedContour(contour, perim);
+  if (!r) return null;
+  const qa = polygonArea(r.quad);
+  if (qa < filled * 0.82 || qa > filled * 1.35) return null;
+  // Desviación del contorno respecto al cuadrilátero: un bulto (pie/sombra/junta pegada)
+  // se aleja del cuadrilátero y se descarta.
+  const s = Math.sqrt(filled);
+  let maxD = 0, sumD = 0, cnt = 0;
+  const strobe = Math.max(1, Math.floor(contour.length / 90));
+  for (let i = 0; i < contour.length; i += strobe) {
+    const d = distToQuad(r.quad, contour[i]);
+    if (d > maxD) maxD = d;
+    sumD += d * d;
+    cnt++;
+  }
+  const rms = Math.sqrt(sumD / Math.max(1, cnt));
+  if (maxD > Math.max(9, 0.12 * s) || rms > Math.max(2.4, 0.03 * s)) return null;
+  let quad = orderQuad(r.quad);
+  if (outset > 0) quad = offsetQuad(quad, outset);
+  return { quad, fill: filled / qa, rms };
+}
+
+/** De una máscara (silueta o binaria) saca candidatos cuadriláteros validados. */
+function collectMaskCandidates(mask, ctx, candidates, minAreaFrac, maxAreaFrac, minFill, maxComps, tag = '', outset = 0, grow = 0) {
+  const { w, h, n } = ctx;
+  const { label, comps } = labelMaskComponents(mask, w, h);
+  const list = comps
+    .filter((c) => c.border === 0 && c.area >= minAreaFrac * n && c.area <= maxAreaFrac * n)
+    .sort((a, b) => b.area - a.area)
+    .slice(0, maxComps);
+  let added = 0;
+  for (const c of list) {
+    const r = quadFromLabelComponent(label, c, w, h, outset, grow);
+    if (!r || r.fill < minFill) continue;
+    const cand = evaluateCardQuad(r.quad, ctx);
+    if (cand) { mergeCandidate(candidates, cand); added++; }
+  }
+  return added;
+}
+
+/** Mediana espacial (2*rad+1)² de una rejilla de bloques, replicando los bordes: así la
+ * ventana siempre tiene el mismo número de bloques y un objeto algo más ancho que un
+ * bloque (pie, tarjeta grande) no domina la mediana. */
+function medianBlockGrid(src, nx, ny, rad) {
+  const out = new Float32Array(nx * ny);
+  const k = 2 * rad + 1;
+  const win = new Float32Array(k * k);
+  const cl = (i, n) => (i < 0 ? 0 : i >= n ? n - 1 : i);
+  for (let by = 0; by < ny; by++) {
+    for (let bx = 0; bx < nx; bx++) {
+      let c = 0;
+      for (let dy = -rad; dy <= rad; dy++) {
+        const yy = cl(by + dy, ny) * nx;
+        for (let dx = -rad; dx <= rad; dx++) win[c++] = src[yy + cl(bx + dx, nx)];
+      }
+      const ws = Float32Array.from(win.subarray(0, c)).sort();
+      out[by * nx + bx] = ws[c >> 1];
+    }
+  }
+  return out;
+}
+
+/**
+ * Máscara de objetos por desviación respecto al fondo local: se estima el color de fondo
+ * (suelo) con la mediana de bloques grandes (más que la tarjeta, para que su mediana siga
+ * siendo suelo aunque la tarjeta caiga dentro del bloque) y se interpolan esos colores;
+ * cada píxel se compara con su fondo (luminancia y crominancia, con las sombras
+ * compensadas) y un Otsu sobre la desviación separa objetos (tarjeta, pie) del suelo.
+ * Funciona con luz desigual, viñeteo, juntas de baldosa y tarjetas casi del color del suelo.
+ */
+function localBgDeviationMask(data, w, h) {
+  const B = Math.max(32, Math.round(Math.min(w, h) / 14));
+  const nx = Math.ceil(w / B), ny = Math.ceil(h / B);
+  const nb = nx * ny;
+  const rY = new Float32Array(nb), rB = new Float32Array(nb), rR = new Float32Array(nb);
+  const hist = new Uint16Array(nb * 96);
+  for (let y = 0; y < h; y++) {
+    const gy = (y / B) | 0;
+    for (let x = 0; x < w; x++) {
+      const gx = (x / B) | 0;
+      const k = (gy * nx + gx) * 96;
+      const o = (y * w + x) * 4;
+      const r = data[o], g = data[o + 1], b = data[o + 2];
+      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
+      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+      hist[k + Math.min(31, (Y / 8) | 0)]++;
+      hist[k + 32 + Math.min(31, (cb / 8) | 0)]++;
+      hist[k + 64 + Math.min(31, (cr / 8) | 0)]++;
+    }
+  }
+  for (let i = 0; i < nb; i++) {
+    const k = i * 96;
+    const med = (off) => {
+      let tot = 0;
+      for (let t = 0; t < 32; t++) tot += hist[k + off + t];
+      let acc = 0;
+      const half = tot / 2;
+      for (let t = 0; t < 32; t++) { acc += hist[k + off + t]; if (acc >= half) return t * 8 + 4; }
+      return 0;
+    };
+    rY[i] = med(0);
+    rB[i] = med(32) - 128;
+    rR[i] = med(64) - 128;
+  }
+  // Mediana espacial 7×7 de los bloques: si la tarjeta ocupa más de medio bloque, la
+  // mediana de ese bloque sería la tarjeta; la de sus vecinos sigue siendo suelo.
+  const bY = medianBlockGrid(rY, nx, ny, 3);
+  const bB = medianBlockGrid(rB, nx, ny, 3);
+  const bR = medianBlockGrid(rR, nx, ny, 3);
+  const dev = new Float32Array(w * h);
+  const hd = new Uint32Array(256);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.max(0, Math.min(ny - 1.001, (y + 0.5) / B - 0.5));
+    const y0 = fy | 0, y1 = Math.min(ny - 1, y0 + 1), wy = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.max(0, Math.min(nx - 1.001, (x + 0.5) / B - 0.5));
+      const x0 = fx | 0, x1 = Math.min(nx - 1, x0 + 1), wx = fx - x0;
+      const i00 = y0 * nx + x0, i10 = y0 * nx + x1, i01 = y1 * nx + x0, i11 = y1 * nx + x1;
+      const w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy;
+      const Yb = bY[i00] * w00 + bY[i10] * w10 + bY[i01] * w01 + bY[i11] * w11;
+      const Bb = bB[i00] * w00 + bB[i10] * w10 + bB[i01] * w01 + bB[i11] * w11;
+      const Rb = bR[i00] * w00 + bR[i10] * w10 + bR[i01] * w01 + bR[i11] * w11;
+      const o = (y * w + x) * 4;
+      const r = data[o], g = data[o + 1], b = data[o + 2];
+      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
+      const ratio = Y / Math.max(1, Yb);
+      const sh = ratio < 1 ? Math.max(0.4, ratio) : 1;
+      const dcb = cb - Bb * sh, dcr = cr - Rb * sh;
+      const d = Math.hypot((ratio - 1) * 45, Math.hypot(dcb, dcr));
+      dev[y * w + x] = d;
+      hd[Math.min(255, d | 0)]++;
+    }
+  }
+  const thr = Math.max(8, otsuThreshold(hd, w * h));
+  // El umbral de Otsu cae en el centro de la meseta (separación nítida objetos/suelo),
+  // pero los bordes del objeto se mezclan con el suelo por el desenfoque y quedarían
+  // fuera: se usa un 80 % del umbral para que la máscara llegue al borde real.
+  const cut = Math.max(6, thr * 0.8);
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) if (dev[i] > cut) mask[i] = 1;
+  return { mask, thr };
+}
+
+/**
+ * Candidatos de tarjeta por contornos:
+ *  1. Siluetas sobre el mapa de bordes de color (Canny + dilatación + contornos): dos
+ *     umbrales, uno para bordes nítidos y otro para bordes suaves.
+ *  2. Máscaras binarias Otsu (objetos claros y oscuros) — tarjetas muy contrastadas.
+ *  3. Si sigue sin haber una detección segura y no es en directo: saturación (papel/DNI
+ *     blanco poco saturado, como microG) y umbral adaptativo (luz desigual).
+ */
+function contourCardCandidates(data, w, h, mag, ctx, candidates, opts) {
+  const n = w * h;
+  const live = !!opts.live;
+  const T0 = opts.T0;
+  let added = 0;
+
+  // 1) Regiones interiores cerradas por el mapa de bordes de color (Canny + dilatación +
+  //    contornos). Se prueban dos umbrales y dos grosores de cierre: el cierre más grueso
+  //    sella huecos del contorno en lados de bajo contraste (tarjeta clara sobre baldosa).
+  const levels = live ? [T0] : [T0, Math.max(10, T0 * 0.62)];
+  outer: for (const T of levels) {
+    const edge = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (mag[i] > T) edge[i] = 1;
+    for (const dilR of (live ? [1] : [1, 2])) {
+      const bar = boxOp(edge, w, h, dilR, true);
+      const filled = fillEnclosed(bar, w, h);
+      if (!filled) continue;
+      // Erosión para romper uniones finas (juntas de baldosa, sombras, bordes de objetos):
+      // cada objeto queda como núcleo separado; se re-etiqueta y se vuelve a dilatar por
+      // componente en quadFromLabelComponent.
+      const grow = dilR * 2 + 2;
+      const core = boxOp(filled, w, h, grow, false);
+      added += collectMaskCandidates(core, ctx, candidates, 0.0009, 0.45, 0.72, live ? 12 : 40, `edge${T.toFixed(0)}d${dilR}`, dilR + 1.2, grow);
+      if (candidates.some((c) => c.confidence === 'alta')) break outer;
+    }
+  }
+
+  // 2) Máscaras Otsu claro / oscuro sobre la luminancia y desviación de crominancia
+  const luma = new Float32Array(n);
+  const hist = new Uint32Array(256);
+  const sat = new Float32Array(n);
+  const cbArr = new Float32Array(n), crArr = new Float32Array(n);
+  for (let i = 0, o = 0; i < n; i++, o += 4) {
+    const r = data[o], g = data[o + 1], b = data[o + 2];
+    const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+    luma[i] = Y;
+    hist[Math.min(255, Y | 0)]++;
+    cbArr[i] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+    crArr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    sat[i] = mx - mn;
+  }
+  const thrL = otsuThreshold(hist, n);
+  const rclose = Math.max(1, Math.round(Math.max(w, h) / 600));
+  if (thrL > 28) {
+    const bright = new Uint8Array(n), dark = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { if (luma[i] > thrL) bright[i] = 1; else dark[i] = 1; }
+    const b1 = closeMask(bright, w, h, rclose);
+    added += collectMaskCandidates(b1, ctx, candidates, 0.0015, 0.6, 0.78, 8, 'otsuB');
+    if (!candidates.some((c) => c.confidence === 'alta')) {
+      const d1 = closeMask(dark, w, h, rclose);
+      added += collectMaskCandidates(d1, ctx, candidates, 0.0015, 0.6, 0.78, 8, 'otsuD');
+    }
+  }
+  if (candidates.some((c) => c.confidence === 'alta')) return added;
+
+  // 2b) Desviación de crominancia respecto al color dominante (mediana): una tarjeta/DNI
+  //     azul o blanca sobre baldosa clara o suelo de color se separa por color aunque su
+  //     luminancia sea casi igual a la del suelo.
+  {
+    const hb = new Uint32Array(512), hr = new Uint32Array(512);
+    let hs = 0;
+    const stp = n > 400000 ? 3 : 2;
+    for (let y = 0; y < h; y += stp) {
+      for (let x = 0; x < w; x += stp) {
+        const i = y * w + x;
+        hb[Math.max(0, Math.min(511, Math.round(cbArr[i]) + 256))]++;
+        hr[Math.max(0, Math.min(511, Math.round(crArr[i]) + 256))]++;
+        hs++;
+      }
+    }
+    const medBin = (hh) => {
+      let acc = 0;
+      for (let t = 0; t < 512; t++) { acc += hh[t]; if (acc >= hs / 2) return t - 256; }
+      return 0;
+    };
+    const cbMed = medBin(hb), crMed = medBin(hr);
+    const cd = new Float32Array(n);
+    const hd = new Uint32Array(256);
+    for (let i = 0; i < n; i++) {
+      const d = Math.hypot(cbArr[i] - cbMed, crArr[i] - crMed);
+      cd[i] = d;
+      hd[Math.min(255, d | 0)]++;
+    }
+    const thrC = otsuThreshold(hd, n);
+    if (thrC > 4) {
+      const cm = new Uint8Array(n);
+      for (let i = 0; i < n; i++) if (cd[i] > thrC) cm[i] = 1;
+      added += collectMaskCandidates(closeMask(cm, w, h, rclose), ctx, candidates, 0.0015, 0.6, 0.78, 8, `chroma${thrC}`);
+    }
+  }
+  if (candidates.some((c) => c.confidence === 'alta')) return added;
+
+  // 2c) Desviación respecto al fondo local (suelo estimado por bloques): tarjetas de
+  //     contraste bajo sobre baldosa, luz desigual o viñeteo.
+  {
+    const lb = localBgDeviationMask(data, w, h);
+    if (lb.thr > 6) {
+      added += collectMaskCandidates(closeMask(lb.mask, w, h, rclose), ctx, candidates, 0.0012, 0.6, 0.78, 8, `localbg${lb.thr}`);
+    }
+  }
+  if (live || candidates.some((c) => c.confidence === 'alta')) return added;
+
+  // 3a) Saturación baja (papel / DNI blanco sobre suelo de color)
+  const hsat = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hsat[Math.min(255, sat[i] | 0)]++;
+  const thrS = otsuThreshold(hsat, n);
+  if (thrS > 4 && thrS < 200) {
+    const lowSat = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (sat[i] <= thrS) lowSat[i] = 1;
+    const s1 = closeMask(lowSat, w, h, Math.max(2, Math.round(Math.max(w, h) / 320)));
+    added += collectMaskCandidates(s1, ctx, candidates, 0.0015, 0.6, 0.78, 8, 'sat');
+  }
+  if (candidates.some((c) => c.confidence === 'alta')) return added;
+
+  // 3b) Umbral adaptativo (media local ± delta): luz desigual, sombras, viñeteo
+  const W2 = Math.max(15, Math.round(Math.min(w, h) / 24) * 2 + 1);
+  const rad = W2 >> 1;
+  const iw = w + 1;
+  const integ = new Float64Array(iw * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let s = 0;
+    const row = y * w;
+    const irow = (y + 1) * iw;
+    const iprev = y * iw;
+    for (let x = 0; x < w; x++) {
+      s += luma[row + x];
+      integ[irow + x + 1] = integ[iprev + x + 1] + s;
+    }
+  }
+  const ab = new Uint8Array(n), ad = new Uint8Array(n);
+  const delta = 14;
+  for (let y = 0; y < h; y++) {
+    const y0 = y > rad ? y - rad : 0, y1 = y + rad < h ? y + rad : h - 1;
+    const row = y * w;
+    const iTop = y0 * iw, iBot = (y1 + 1) * iw;
+    for (let x = 0; x < w; x++) {
+      const x0 = x > rad ? x - rad : 0, x1 = x + rad < w ? x + rad : w - 1;
+      const cnt = (y1 - y0 + 1) * (x1 - x0 + 1);
+      const sum = integ[iBot + x1 + 1] - integ[iTop + x1 + 1] - integ[iBot + x0] + integ[iTop + x0];
+      const mean = sum / cnt;
+      const v = luma[row + x];
+      if (v > mean + delta) ab[row + x] = 1;
+      else if (v < mean - delta) ad[row + x] = 1;
+    }
+  }
+  const rcloseA = Math.max(2, Math.round(Math.max(w, h) / 550));
+  added += collectMaskCandidates(closeMask(ab, w, h, rcloseA), ctx, candidates, 0.0015, 0.6, 0.78, 8, 'adapB');
+  if (!candidates.some((c) => c.confidence === 'alta')) {
+    added += collectMaskCandidates(closeMask(ad, w, h, rcloseA), ctx, candidates, 0.0015, 0.6, 0.78, 8, 'adapD');
+  }
+  return added;
 }
 
 /**
@@ -797,59 +1395,46 @@ export function detectCardFromPixels(data, w, h, wantAspect = CARD_REF.heightMm 
 
   const candidates = [];
   let usedT = T0;
-  // Tres pasadas:
-  //  A) orientada, umbral normal (bordes nítidos: la mayoría de fotos);
-  //  B) umbral alto y ventana angular ancha: lados de poco contraste cuyo gradiente por
-  //     píxel dispersa varios grados (tarjeta clara sobre baldosa clara, por ejemplo);
-  //  C) reintento a umbral bajo solo si el mapa de bordes sigue siendo limpio.
   const Thi = Math.min(110, Math.max(T0 * 2.2, 34));
-  // En directo (cámara) solo la pasada principal y, si no encuentra nada, la de bordes
-  // suaves; en foto se hacen las tres.
-  const passes = live
-    ? [
-        { T: T0, halfDeg: 4, minVotes: params.minVotes, maxLines: params.maxLines },
-      ]
-    : [
-        // Principal: umbral alto (solo bordes fuertes: poco ruido de texturas) y ventana
-        // angular ancha, que absorbe la dispersión de la normal en lados de bajo contraste.
-        { T: Thi, halfDeg: 14, minVotes: params.minVotes + 4, maxLines: 64 },
-        // Bordes suaves (tarjetas de muy bajo contraste): umbral normal y ventana estrecha.
-        { T: T0, halfDeg: 4, minVotes: params.minVotes, maxLines: 40 },
-        // Último recurso con umbral bajo, solo si el mapa de bordes sigue siendo limpio.
-        { T: Math.max(11, T0 * 0.62), halfDeg: 4, minVotes: params.minVotes, maxLines: 40, cleanOnly: true },
-      ];
-  for (const pass of passes) {
-    if (pass.skipIfFound && candidates.length) break;
-    if (pass.cleanOnly && pass.T >= T0 - 2) continue;
-    usedT = pass.T;
-    const Tlow = Math.max(9, pass.T * 0.62);
-    const onLow = new Uint8Array(n);
+  // Mapa de soporte común para evaluar candidatos (bordes por encima del ruido).
+  const onLow = new Uint8Array(n);
+  {
+    const Tlow = Math.max(8, T0 * 0.55);
     for (let i = 0; i < n; i++) if (mag[i] > Tlow) onLow[i] = 1;
-    const { idx } = thinEdges(mag, dir, w, h, pass.T);
-    if (idx.length < 40) continue;
-    if (pass.cleanOnly && idx.length > 0.035 * n) continue;
-    const segs = houghSegments(idx, ang, w, h, {
-      nt: params.nt, minVotes: pass.minVotes, maxLines: pass.maxLines, minLen: params.minLen, halfDeg: pass.halfDeg,
-    });
-    if (segs.length < 4) continue;
-    const ctx = { w, h, n, onLow, data, want: wantAspect, minSide: params.minSide };
-    const quads = assembleCardQuads(segs, w, h, wantAspect, params.minSide, n, onLow);
-    for (const raw of quads) {
-      const c = evaluateCardQuad(orderQuad(raw), ctx);
-      if (c) mergeCandidate(candidates, c);
-    }
   }
-  if (!candidates.some((c) => c.confidence === 'alta')) {
-    // Pista extra: componente clara de Otsu con proporción de tarjeta. Funciona cuando el
-    // contorno por líneas falla pero la tarjeta es más clara que el suelo (p. ej. tarjeta
-    // clara sobre baldosa clara con juntas).
-    const Tlow = Math.max(9, T0 * 0.62);
-    const onLow = new Uint8Array(n);
-    for (let i = 0; i < n; i++) if (mag[i] > Tlow) onLow[i] = 1;
-    const bright = detectQuadFromPixels(data, w, h, { expectAspect: wantAspect });
-    if (bright.found) {
-      const c = evaluateCardQuad(orderQuad(bright.corners), { w, h, n, onLow, data, want: wantAspect, minSide: params.minSide });
-      if (c) { c.score += 0.03; mergeCandidate(candidates, c); }
+  const ctx = { w, h, n, onLow, data, want: wantAspect, minSide: params.minSide };
+
+  // 1) Contornos estilo escáner de documentos (siluetas de bordes y máscaras de color).
+  contourCardCandidates(data, w, h, mag, ctx, candidates, { live, T0 });
+
+  // 2) Si en foto no hay una detección segura, líneas Hough como respaldo (bordes muy
+  //    suaves o tarjetas que solo se distinguen por color).
+  if (!live && !candidates.some((c) => c.confidence === 'alta')) {
+    const passes = [
+      // Principal: umbral alto (solo bordes fuertes: poco ruido de texturas) y ventana
+      // angular ancha, que absorbe la dispersión de la normal en lados de bajo contraste.
+      { T: Thi, halfDeg: 14, minVotes: params.minVotes + 4, maxLines: 64 },
+      // Bordes suaves (tarjetas de muy bajo contraste): umbral normal y ventana estrecha.
+      { T: T0, halfDeg: 4, minVotes: params.minVotes, maxLines: 40 },
+      // Último recurso con umbral bajo, solo si el mapa de bordes sigue siendo limpio.
+      { T: Math.max(11, T0 * 0.62), halfDeg: 4, minVotes: params.minVotes, maxLines: 40, cleanOnly: true },
+    ];
+    for (const pass of passes) {
+      if (candidates.some((c) => c.confidence === 'alta')) break;
+      if (pass.cleanOnly && pass.T >= T0 - 2) continue;
+      usedT = pass.T;
+      const { idx } = thinEdges(mag, dir, w, h, pass.T);
+      if (idx.length < 40) continue;
+      if (pass.cleanOnly && idx.length > 0.035 * n) continue;
+      const segs = houghSegments(idx, ang, w, h, {
+        nt: params.nt, minVotes: pass.minVotes, maxLines: pass.maxLines, minLen: params.minLen, halfDeg: pass.halfDeg,
+      });
+      if (segs.length < 4) continue;
+      const quads = assembleCardQuads(segs, w, h, wantAspect, params.minSide, n, onLow);
+      for (const raw of quads) {
+        const c = evaluateCardQuad(orderQuad(raw), ctx);
+        if (c) mergeCandidate(candidates, c);
+      }
     }
   }
   candidates.sort((a, b) => b.score - a.score);
@@ -864,13 +1449,13 @@ export function detectCardFromPixels(data, w, h, wantAspect = CARD_REF.heightMm 
 }
 
 /**
- * Refina las 4 esquinas por gradiente a resolución completa: en cada lado muestrea perfiles
- * RGB normales y busca la posición de un ESCALÓN sostenido (media interior − media exterior
- * en ±1–2,5 px proyectada sobre la dirección de color esperada fuera→dentro), no de una
- * línea fina. De todos los escalones del mismo sentido que el borde, elige el MÁS EXTERIOR:
- * el borde de la tarjeta es lo primero que hay al entrar desde fuera, y el texto, la foto
- * o la banda MRZ quedan por dentro (y a menudo con el color invertido, con lo que se
- * descartan solos). Ajusta rectas robustas y corta las rectas consecutivas.
+ * Refina las 4 esquinas a resolución completa buscando cada lado como una RECTA sobre los
+ * picos de escalón de color a lo largo de su normal (banda `band` px). En cada muestra se
+ * calcula la respuesta de escalón (media interior − media exterior proyectada sobre la
+ * dirección de color esperada fuera→dentro) y se guardan sus máximos locales; una RANSAC
+ * determinista elige la recta con más peso (el borde de la tarjeta es largo y recto) y se
+ * reajusta por mínimos cuadrados ponderados. Tolera candidatos sesgados varios píxeles y
+ * no se engancha al texto, la foto, el holograma ni al pie cercano.
  * `opts.dirs`: 4 vectores RGB unitarios (dirección esperada fuera→dentro por lado).
  */
 export function refineQuadGradient(srcData, corners, band, opts = {}) {
@@ -891,33 +1476,39 @@ export function refineQuadGradient(srcData, corners, band, opts = {}) {
   };
   const cx = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) / 4;
   const cy = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4;
-  const step = 0.5;
-  const half = Math.max(5, Math.round(band / step));
+  const stepS = 0.5;
+  const half = Math.max(4, Math.round(band / stepS));
   const ns = 2 * half + 1;
   const prof = new Float32Array(ns * 3);
   const str = new Float32Array(ns);
-  // Ventanas interior/exterior: ±1–2,5 px con banda normal; más finas en la pasada final.
-  const D2 = Math.min(5, Math.max(2, half - 2));
+  const D2 = Math.min(5, Math.max(2, half - 1));
   const D1 = Math.max(1, D2 - 3);
   const win = D2 - D1 + 1;
+  let seed = 2463534242;
+  const rnd = () => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return ((seed >>> 0) / 4294967296);
+  };
   const lines = [];
   for (let i = 0; i < 4; i++) {
     const a = corners[i], b = corners[(i + 1) % 4];
     const ex = b[0] - a[0], ey = b[1] - a[1];
     const len = Math.hypot(ex, ey);
     if (len < 12) return null;
-    let nx = -ey / len, ny = ex / len;
+    const ux = ex / len, uy = ey / len;
+    let nx = -uy, ny = ux;
     const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
-    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }
+    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; } // normal hacia dentro
     const dir = dirs && dirs[i] ? dirs[i] : null;
-    const count = Math.max(18, Math.min(220, Math.round((len * 0.76) / 2)));
-    const pts = [];
+    const count = Math.max(14, Math.min(220, Math.round((len * 0.8) / 2)));
+    const peaks = [];
     for (let j = 0; j < count; j++) {
-      const t = 0.12 + (j / (count - 1)) * 0.76;
+      const t = 0.18 + (j / (count - 1)) * 0.64;
       const px = a[0] + ex * t, py = a[1] + ey * t;
       let ok = true;
       for (let k = 0; k < ns; k++) {
-        if (!rgbAt(px + nx * (k - half) * step, py + ny * (k - half) * step)) { ok = false; break; }
+        const s = (k - half) * stepS;
+        if (!rgbAt(px + nx * s, py + ny * s)) { ok = false; break; }
         prof[k * 3] = tmp[0]; prof[k * 3 + 1] = tmp[1]; prof[k * 3 + 2] = tmp[2];
       }
       if (!ok) continue;
@@ -931,49 +1522,85 @@ export function refineQuadGradient(srcData, corners, band, opts = {}) {
           db += prof[ki + 2] - prof[ko + 2];
         }
         dr /= win; dg /= win; db /= win;
-        const v = dir ? dr * dir[0] + dg * dir[1] + db * dir[2] : Math.sqrt(dr * dr + dg * dg + db * db);
+        // Proyección del escalón sobre la dirección esperada fuera→dentro: así una banda
+        // o un texto interior, cuyo salto tiene otra dirección, no compite con el borde.
+        // Sin dirección (p. ej. en directo), magnitud.
+        const v = dir ? dr * dir[0] + dg * dir[1] + db * dir[2] : Math.hypot(dr, dg, db);
         str[k] = v;
         if (v > maxS) maxS = v;
       }
-      if (maxS < 7) continue;
-      // Primer cruce exterior de un escalón fuerte del mismo sentido que el borde esperado.
-      const thrS = maxS * 0.38;
-      let k0 = -1;
-      for (let k = D2 + 1; k < ns - D2 - 1; k++) if (str[k] >= thrS) { k0 = k; break; }
-      if (k0 < 0) continue;
-      // Máximo local más cercano a ese cruce (centro del escalón, no su flanco).
-      let pK = k0;
-      for (let k = k0; k <= Math.min(ns - D2 - 1, k0 + 6); k++) {
-        if (str[k] > str[pK]) pK = k;
-        else if (k > k0 + 1 && str[k] < str[pK] * 0.9) break;
+      if (maxS < 6) continue;
+      const thr = Math.max(8, maxS * 0.09);
+      // Se elige el pico fuerte MÁS EXTERIOR de la muestra (el borde de la tarjeta es lo
+      // primero que aparece al entrar desde fuera; el texto/MRZ/foto quedan por dentro).
+      let pk = -1;
+      for (let k = D2 + 1; k < ns - D2 - 1; k++) {
+        const v = str[k];
+        if (v >= thr && v >= str[k - 1] && v > str[k + 1]) { pk = k; break; }
       }
-      const r0 = str[pK - 1], r1 = str[pK], r2 = str[pK + 1];
-      const den = r0 - 2 * r1 + r2;
-      const off = Math.abs(den) > 1e-6 ? Math.max(-0.5, Math.min(0.5, 0.5 * (r0 - r2) / den)) : 0;
-      const s = (pK - half + off) * step;
-      pts.push([px + nx * s, py + ny * s, Math.max(4, r1)]);
+      if (pk < 0) continue;
+      const peak = str[pk];
+      const low = peak * 0.72;
+      let kl = pk, kr = pk;
+      while (kl - 1 > D2 && str[kl - 1] >= low) kl--;
+      while (kr + 1 < ns - D2 - 1 && str[kr + 1] >= low) kr++;
+      // Centroide de la meseta del pico: sin sesgo hacia fuera aunque la meseta sea ancha.
+      let sw = 0, ss = 0;
+      for (let k = kl; k <= kr; k++) {
+        const w = str[k] - 0.5 * peak;
+        if (w <= 0) continue;
+        sw += w;
+        ss += w * (k - half) * stepS;
+      }
+      if (sw <= 0) continue;
+      peaks.push({ t, s: ss / sw, w: peak });
     }
-    if (pts.length < 10) return null;
-    const strengths = pts.map((p) => p[2]).sort((x, y) => x - y);
-    const thr = Math.max(5, strengths[Math.floor(strengths.length * 0.45)]);
-    const good = pts.filter((p) => p[2] >= thr);
-    if (good.length < 8) return null;
-    const strong = good.slice().sort((x, y) => y[2] - x[2]).slice(0, Math.max(8, Math.ceil(good.length * 0.6)));
-    let line = fitLine(strong);
+    if (peaks.length < 10) return null;
+    // RANSAC determinista: recta s(t) = c + m·(t−0,5)·len sobre los picos de escalón.
+    let bestM = 0, bestC = 0, bestScore = -1;
+    for (let it = 0; it < 140; it++) {
+      const p1 = peaks[Math.floor(rnd() * peaks.length)];
+      const p2 = peaks[Math.floor(rnd() * peaks.length)];
+      if (Math.abs(p2.t - p1.t) < 0.15) continue;
+      const m = (p2.s - p1.s) / ((p2.t - p1.t) * len);
+      if (Math.abs(m) > 0.6) continue;
+      const c = p1.s - m * (p1.t - 0.5) * len;
+      let score = 0, inl = 0, tmin = 1, tmax = 0;
+      for (const pk of peaks) {
+        const pred = c + m * (pk.t - 0.5) * len;
+        if (Math.abs(pk.s - pred) < 1.35) {
+          score += pk.w;
+          inl++;
+          if (pk.t < tmin) tmin = pk.t;
+          if (pk.t > tmax) tmax = pk.t;
+        }
+      }
+      if (inl < Math.max(6, Math.round(count * 0.25)) || tmax - tmin < 0.3) continue;
+      score *= 0.5 + (tmax - tmin);
+      // Prior de proximidad asimétrico: el borde real de la tarjeta es la línea EXTERIOR;
+      // las líneas interiores paralelas (MRZ, bandas, marco de la foto) están hacia dentro
+      // (c positivo) y se penalizan mucho más que estar algo por fuera (c negativo).
+      const cRel = c / Math.max(2, band);
+      score /= cRel > 0 ? 1 + 4.0 * cRel * cRel : 1 + 0.6 * cRel * cRel;
+      if (score > bestScore) { bestScore = score; bestM = m; bestC = c; }
+    }
+    if (bestScore < 0) return null;
+    let m = bestM, c = bestC, tol = 1.3;
     for (let it = 0; it < 3; it++) {
-      const tol = it === 0 ? 1.5 : 1.0;
-      const inl = good.filter((p) => Math.abs((p[0] - line.cx) * line.dy - (p[1] - line.cy) * line.dx) < tol);
-      if (inl.length < 8) break;
-      let mn = Infinity, mxT = -Infinity;
-      for (const p of inl) {
-        const s = p[0] * (ex / len) + p[1] * (ey / len);
-        if (s < mn) mn = s;
-        if (s > mxT) mxT = s;
+      let sw = 0, st = 0, ss = 0, stt = 0, sts = 0, cnt = 0;
+      for (const pk of peaks) {
+        const dt = (pk.t - 0.5) * len;
+        if (Math.abs(pk.s - (c + m * dt)) > tol) continue;
+        sw += pk.w; st += pk.w * dt; ss += pk.w * pk.s; stt += pk.w * dt * dt; sts += pk.w * dt * pk.s; cnt++;
       }
-      if (mxT - mn < 0.35 * len) break;
-      line = fitLine(inl);
+      if (cnt < 6) break;
+      const det = sw * stt - st * st;
+      if (Math.abs(det) < 1e-9) break;
+      m = (sw * sts - st * ss) / det;
+      c = (ss * stt - st * sts) / det;
+      tol = it === 0 ? 1.0 : 0.7;
     }
-    lines.push(line);
+    lines.push({ cx: mx + nx * c, cy: my + ny * c, dx: ux + nx * m, dy: uy + ny * m });
   }
   const out = [];
   for (let i = 0; i < 4; i++) {
@@ -985,7 +1612,86 @@ export function refineQuadGradient(srcData, corners, band, opts = {}) {
   if (!isConvexQuad(ordered)) return null;
   const maxMove = Math.max(...ordered.map((p, i) => dist(p, corners[i])));
   if (maxMove > band * 2.4) return null;
+  const a0 = polygonArea(corners), a1 = polygonArea(ordered);
+  if (a1 < a0 * 0.45 || a1 > a0 * 1.7) return null;
   return ordered;
+}
+
+/**
+ * Ajuste de un cuadrilátero a los escalones de color de sus lados: media de la proyección
+ * del salto de color (fuera→dentro, ±1–4 px) sobre la dirección esperada. Sirve para
+ * aceptar un afinado solo si de verdad mejora el alineamiento con el borde.
+ */
+function quadStepScore(srcData, corners, dirs) {
+  const w = srcData.width, h = srcData.height, data = srcData.data;
+  const cIn = [0, 0, 0], cOut = [0, 0, 0];
+  const sample = (x, y, out) => {
+    if (x < 0 || y < 0 || x > w - 1 || y > h - 1) return false;
+    const x0 = x | 0, y0 = y | 0;
+    const x1 = x0 < w - 1 ? x0 + 1 : x0, y1 = y0 < h - 1 ? y0 + 1 : y0;
+    const fx = x - x0, fy = y - y0;
+    const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+    const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4, i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
+    out[0] = data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11;
+    out[1] = data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11;
+    out[2] = data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11;
+    return true;
+  };
+  const cx = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) / 4;
+  const cy = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4;
+  let total = 0, cnt = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i], b = corners[(i + 1) % 4];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const len = Math.hypot(ex, ey);
+    if (len < 8) continue;
+    let nx = -ey / len, ny = ex / len;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }
+    const dir = dirs && dirs[i] ? dirs[i] : null;
+    const off = Math.max(1.2, Math.min(4, len * 0.025));
+    const nS = Math.max(6, Math.min(30, Math.round(len / 3)));
+    for (let j = 0; j < nS; j++) {
+      const t = 0.12 + (j / (nS - 1)) * 0.76;
+      const px = a[0] + ex * t, py = a[1] + ey * t;
+      if (!sample(px + nx * off, py + ny * off, cIn) || !sample(px - nx * off, py - ny * off, cOut)) continue;
+      const dr = cIn[0] - cOut[0], dg = cIn[1] - cOut[1], db = cIn[2] - cOut[2];
+      let v = dir ? dr * dir[0] + dg * dir[1] + db * dir[2] : Math.hypot(dr, dg, db);
+      if (v < 0) v = 0;
+      total += v;
+      cnt++;
+    }
+  }
+  return cnt ? total / cnt : 0;
+}
+
+/**
+ * Afina un cuadrilátero candidato a resolución completa: 3 pasadas de refineQuadGradient
+ * con banda decreciente y se queda la mejor según quadStepScore (nunca empeora un
+ * candidato que ya estaba bien alineado). Devuelve { corners, refined }.
+ */
+export function refineCardQuad(srcData, corners, dirs) {
+  const per0 = dist(corners[0], corners[1]) + dist(corners[1], corners[2]) + dist(corners[2], corners[3]) + dist(corners[3], corners[0]);
+  const band = Math.max(7, Math.min(18, Math.round(0.14 * per0 / 4)));
+  const rOpts = dirs ? { dirs } : {};
+  let best = corners;
+  let bestScore = quadStepScore(srcData, corners, dirs);
+  let cur = corners;
+  for (const b of [band, Math.max(3, Math.round(band * 0.35)), 2]) {
+    const r = refineQuadGradient(srcData, cur, b, rOpts);
+    if (!r) break;
+    const sc = quadStepScore(srcData, r, dirs);
+    // Solo se acepta un afinado claramente mejor: así un candidato ya bien alineado no se
+    // degrada por saltar a un borde interior más contrastado.
+    if (sc > bestScore * 1.005 + 0.05) { best = r; bestScore = sc; }
+    cur = r;
+  }
+  if (best === corners) return { corners, refined: false };
+  const inside = best.every((p) => p[0] >= 0 && p[1] >= 0 && p[0] <= srcData.width - 1 && p[1] <= srcData.height - 1);
+  if (!inside || !isConvexQuad(best)) return { corners, refined: false };
+  const a0 = polygonArea(corners), a1 = polygonArea(best);
+  if (a1 < a0 * 0.5 || a1 > a0 * 1.35) return { corners, refined: false };
+  return { corners: best, refined: true };
 }
 
 /**
@@ -1018,23 +1724,14 @@ export function detectCardQuad(src, srcW, srcH, srcData = null, opts = {}) {
     let corners = cand.quad.map(toSrc);
     let refined = false;
     if (srcData && !opts.noRefine) {
-      const band = Math.max(5, Math.min(11, Math.round(3.0 * scale + 2)));
-      const rOpts = cand.geometry && cand.geometry.sideDirs ? { dirs: cand.geometry.sideDirs } : {};
-      let r = refineQuadGradient(srcData, corners, band, rOpts);
-      if (r) {
-        const r2 = refineQuadGradient(srcData, r, 2.5, rOpts);
-        if (r2) r = r2;
-        const r3 = refineQuadGradient(srcData, r, 1.5, rOpts);
-        if (r3) r = r3;
-        const a0 = polygonArea(corners), a1 = polygonArea(r);
-        const inside = r.every((p) => p[0] >= 0 && p[1] >= 0 && p[0] <= srcW - 1 && p[1] <= srcH - 1);
-        if (inside && isConvexQuad(r) && a1 > a0 * 0.82 && a1 < a0 * 1.2) { corners = r; refined = true; }
-      }
+      const sdirs = cand.sideDirs || (cand.geometry && cand.geometry.sideDirs) || null;
+      const rr = refineCardQuad(srcData, corners, sdirs);
+      if (rr.refined) { corners = rr.corners; refined = true; }
     }
     const confidence = refined && cand.confidence === 'alta' ? 'alta' : 'media';
     cands.push({
       corners, confidence, score: cand.score + (refined ? 0.05 : 0),
-      support: cand.support, dev: cand.dev, geometry: cand,
+      support: cand.support, dev: cand.dev, sideDirs: cand.sideDirs || null, geometry: cand,
     });
   }
   cands.sort((a, b) => b.score - a.score);
@@ -1058,7 +1755,9 @@ export function chooseCardCandidate(srcData, candidates, cardRef = CARD_REF) {
   for (const cand of candidates) {
     let m;
     try {
-      const cal = computeCalibration(cand.corners, cardRef, { mode: 'card', S: 2 });
+      const cal = computeCalibration(cand.corners, cardRef, {
+        mode: 'card', S: 2, imgW: srcData.width, imgH: srcData.height,
+      });
       const rect = rectify(srcData, cal);
       m = measureFloorFoot(rect, cal);
     } catch { continue; }
@@ -1102,41 +1801,44 @@ function quadFromHull(hull, hullArea, diag) {
     }
     return out;
   };
-  const eps = 0.02 * diag;
-  const i1 = dpIndices(chain(a, b), eps);
-  const i2 = dpIndices(chain(b, a), eps);
-  const n1 = chain(a, b).length;
-  const n2 = chain(b, a).length;
-  const verts = [];
-  for (let k = 0; k < i1.length - 1; k++) verts.push((a + i1[k]) % m);
-  for (let k = 0; k < i2.length - 1; k++) verts.push((b + i2[k]) % m);
-
-  if (verts.length === 4 && new Set(verts).size === 4) {
-    // 2) Refinado: ajustar cada lado con todos los puntos del hull de su arco.
+  const cAB = chain(a, b), cBA = chain(b, a);
+  // 2) Douglas–Peucker (approxPolyDP) con varios épsilon, como los escáneres de
+  //    documentos: se prueba del más fino al más grueso y se queda el primer
+  //    cuadrilátero convexo con sentido; cada lado se reajusta con el arco de la
+  //    envolvente que le corresponde.
+  for (const epsF of [0.02, 0.03, 0.045, 0.06, 0.08]) {
+    const eps = epsF * diag;
+    const i1 = dpIndices(cAB, eps);
+    const i2 = dpIndices(cBA, eps);
+    const vertsIdx = [];
+    for (let k = 0; k < i1.length - 1; k++) vertsIdx.push((a + i1[k]) % m);
+    for (let k = 0; k < i2.length - 1; k++) vertsIdx.push((b + i2[k]) % m);
+    if (vertsIdx.length !== 4 || new Set(vertsIdx).size !== 4) continue;
+    // Refinado: ajustar cada lado con todos los puntos del hull de su arco.
     const lines = [];
+    let ok = true;
     for (let k = 0; k < 4; k++) {
-      const from = verts[k];
-      const to = verts[(k + 1) % 4];
+      const from = vertsIdx[k], to = vertsIdx[(k + 1) % 4];
       const arc = [];
       for (let idx = from; ; idx = (idx + 1) % m) {
         arc.push(hull[idx]);
         if (idx === to) break;
       }
-      if (arc.length < 3) arc.push(...arc); // lado de 1 vértice: no debería pasar
+      if (arc.length < 2) { ok = false; break; }
       lines.push(fitLine(arc));
     }
+    if (!ok) continue;
     const corners = [];
-    let ok = true;
     for (let k = 0; k < 4; k++) {
       const p = intersectLines(lines[(k + 3) % 4], lines[k]);
       if (!p || !isFinite(p[0]) || !isFinite(p[1])) { ok = false; break; }
       corners.push(p);
     }
-    if (ok) {
-      const ordered = orderQuad(corners);
-      const area = polygonArea(ordered);
-      if (isConvexQuad(ordered) && area > hullArea * 0.75 && area < hullArea * 1.35) return ordered;
-    }
+    if (!ok) continue;
+    const ord = orderQuad(corners);
+    if (!isConvexQuad(ord)) continue;
+    const area = polygonArea(ord);
+    if (area > hullArea * 0.72 && area < hullArea * 1.4) return ord;
   }
 
   // 3) Fallback: extremos en las cuatro diagonales.
@@ -1205,7 +1907,70 @@ export function computeCalibration(corners, paper, opts = {}) {
   // false la fuerza vertical, undefined lo deduce (fiable con cámara casi paralela al suelo).
   const rotated = opts.rotate === undefined ? horiz > vert : !!opts.rotate;
   let view, S;
-  if (mode === 'card') {
+  let dynamic = false;
+  // En foto (se conocen las dimensiones de la imagen) y para pie en el SUELO junto a la
+  // referencia (tarjeta/DNI o folio al lado), la ortofoto cubre TODO el suelo visible en
+  // la foto: la referencia puede estar en cualquier sitio y el pie en cualquier otro.
+  const canDynamic = mode !== 'on' && !!(opts.imgW > 0) && !!(opts.imgH > 0);
+  if (canDynamic) {
+    dynamic = true;
+    const imgPts = rotated ? [c[0], c[3], c[2], c[1]] : c;
+    const toMm = homography(imgPts, [[0, 0], [W, 0], [W, H], [0, H]]);
+    const pad = opts.pad !== undefined ? opts.pad : mode === 'card' ? 520 : 420;
+    const winX0 = -pad, winY0 = -pad, winX1 = W + pad, winY1 = H + pad;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    // Rejilla de puntos de la foto proyectada al plano del suelo (mm): su envolvente es lo
+    // que de verdad se ve del suelo, recortado a la ventana alrededor de la referencia.
+    const G = 8;
+    for (let gy = 0; gy <= G; gy++) {
+      const y = (gy / G) * (opts.imgH - 1);
+      for (let gx = 0; gx <= G; gx++) {
+        const x = (gx / G) * (opts.imgW - 1);
+        const [mx, my] = applyH(toMm, x, y);
+        if (!isFinite(mx) || !isFinite(my) || Math.abs(mx) > 4000 || Math.abs(my) > 4000) continue;
+        if (mx < minX) minX = mx;
+        if (mx > maxX) maxX = mx;
+        if (my < minY) minY = my;
+        if (my > maxY) maxY = my;
+      }
+    }
+    if (!(maxX > minX) || !(maxY > minY)) {
+      minX = winX0; maxX = winX1; minY = winY0; maxY = winY1;
+    }
+    // Envolvente de lo visible en la foto ∩ ventana máxima alrededor de la referencia
+    // (los puntos que caen fuera de la ventana la extienden hasta su borde).
+    const mg = 6;
+    const bMinX = minX, bMaxX = maxX, bMinY = minY, bMaxY = maxY;
+    minX = Math.max(winX0, bMinX - mg);
+    maxX = Math.min(winX1, bMaxX + mg);
+    minY = Math.max(winY0, bMinY - mg);
+    maxY = Math.min(winY1, bMaxY + mg);
+    if (!(maxX > minX) || !(maxY > minY)) {
+      const small = Math.min(pad, 60);
+      minX = -small; maxX = W + small; minY = -small; maxY = H + small;
+    }
+    // Al menos la referencia con un margen mínimo para que la ortofoto no la recorte.
+    const minW = W + 30, minH = H + 30;
+    if (maxX - minX < minW) {
+      const mcx = (minX + maxX) / 2;
+      minX = Math.max(winX0, mcx - minW / 2);
+      maxX = Math.min(winX1, mcx + minW / 2);
+    }
+    if (maxY - minY < minH) {
+      const mcy = (minY + maxY) / 2;
+      minY = Math.max(winY0, mcy - minH / 2);
+      maxY = Math.min(winY1, mcy + minH / 2);
+    }
+    view = { vx0: minX, vy0: minY, vw: maxX - minX, vh: maxY - minY };
+    // Resolución métrica: 2 px/mm por defecto, rebajada si la vista es muy grande para
+    // no pasar de ~2,3 MP (móvil), y subida si el encuadre es muy justo.
+    let sc = opts.S || 2;
+    const maxPx = opts.maxPx || 2300000;
+    sc = Math.min(sc, Math.sqrt(maxPx / (view.vw * view.vh)));
+    const longView = Math.max(view.vw, view.vh);
+    if (longView * sc < 1000) sc = Math.min(4, 1000 / longView);
+    S = Math.max(1.0, sc);
+  } else if (mode === 'card') {
     view = CARD_VIEW;
     S = 4;
   } else if (mode === 'beside') {
@@ -1215,7 +1980,7 @@ export function computeCalibration(corners, paper, opts = {}) {
     view = { vx0: -MARGIN_MM, vy0: -MARGIN_MM, vw: W + 2 * MARGIN_MM, vh: H + 2 * MARGIN_MM };
     S = Math.max(W, H) > 350 ? 3 : 4;
   }
-  if (opts.S) S = opts.S;
+  if (opts.S && !dynamic) S = opts.S;
   const X = (mm) => (mm - view.vx0) * S;
   const Y = (mm) => (mm - view.vy0) * S;
   const outW = Math.round(view.vw * S);
@@ -1234,6 +1999,7 @@ export function computeCalibration(corners, paper, opts = {}) {
     autoRotated: opts.rotate === undefined,
     mode,
     refW: W, refH: H,
+    dynamic,
   };
 }
 
@@ -1247,9 +2013,13 @@ export function defaultQuadFor(ref, w, h) {
   return [[cx - qw / 2, cy - qh / 2], [cx + qw / 2, cy - qh / 2], [cx + qw / 2, cy + qh / 2], [cx - qw / 2, cy + qh / 2]];
 }
 
-/** Genera la ortofoto (RGBA) a partir de la imagen original. */
+/** Genera la ortofoto (RGBA) a partir de la imagen original. Incluye `valid`
+ * (1 = píxel que viene de la foto; 0 = fuera del encuadre, relleno oscuro). */
 export function rectify(srcImageData, cal) {
-  return warp(srcImageData, cal.H, cal.outW, cal.outH);
+  const valid = new Uint8Array(cal.outW * cal.outH);
+  const res = warp(srcImageData, cal.H, cal.outW, cal.outH, undefined, valid);
+  res.valid = valid;
+  return res;
 }
 
 // ───────────────────────────── Segmentación y medición ─────────────────────────────
@@ -1482,222 +2252,308 @@ function measureMask(mask, rw, rh, S, rx0, ry0, touchingEdge) {
   };
 }
 
-/** Resuelve un sistema 3×3 (array fila mayor) por eliminación gaussiana con pivote. */
-function solve3(M, v) {
-  const a = M.slice(), b = v.slice();
-  for (let c = 0; c < 3; c++) {
-    let p = c;
-    for (let r = c + 1; r < 3; r++) if (Math.abs(a[r * 3 + c]) > Math.abs(a[p * 3 + c])) p = r;
-    if (Math.abs(a[p * 3 + c]) < 1e-12) return null;
-    if (p !== c) {
-      for (let k = 0; k < 3; k++) { const t = a[c * 3 + k]; a[c * 3 + k] = a[p * 3 + k]; a[p * 3 + k] = t; }
-      const t = b[c]; b[c] = b[p]; b[p] = t;
-    }
-    for (let r = c + 1; r < 3; r++) {
-      const f = a[r * 3 + c] / a[c * 3 + c];
-      for (let k = c; k < 3; k++) a[r * 3 + k] -= f * a[c * 3 + k];
-      b[r] -= f * b[c];
-    }
-  }
-  const x = [0, 0, 0];
-  for (let r = 2; r >= 0; r--) {
-    let s = b[r];
-    for (let k = r + 1; k < 3; k++) s -= a[r * 3 + k] * x[k];
-    x[r] = s / a[r * 3 + r];
-  }
-  return x;
-}
-
 /**
- * Modelo de color del suelo en una región: planos Y(x,y), Cb(x,y), Cr(x,y) ajustados por
- * mínimos cuadrados (con una pasada de descarte de atípicos). Absorbe iluminación y viñeteo.
+ * Máscara de primer plano del SUELO de la ortofoto: se estima el color del suelo por
+ * bloques (mediana por histograma + filtro espacial de medianas 5×5, resistente al pie, a
+ * la tarjeta y a los píxeles fuera de la foto) y se interpola por píxel; se marca lo que
+ * se aleja del suelo en luminancia (ratio compensando sombras) o crominancia. Robusto a
+ * viñeteo, luz desigual, vetas de madera y juntas de baldosa.
  */
-function fitFloorColor(data, width, rx0, ry0, rw, rh) {
-  const nx = Math.max(2, Math.floor(rw / 3));
-  const ny = Math.max(2, Math.floor(rh / 3));
-  const m = nx * ny;
-  const Xn = new Float32Array(m), Yn = new Float32Array(m);
-  const Yc = new Float32Array(m), Cb = new Float32Array(m), Cr = new Float32Array(m);
-  let k = 0;
-  for (let j = 0; j < ny; j++) {
-    const y = ry0 + Math.round((j + 0.5) * rh / ny);
-    const yn = ((j + 0.5) / ny) * 2 - 1;
-    for (let i = 0; i < nx; i++, k++) {
-      const x = rx0 + Math.round((i + 0.5) * rw / nx);
-      const o = (y * width + x) * 4;
+function floorBackgroundModel(data, W, H, blocked) {
+  const B = Math.max(24, Math.min(150, Math.round(Math.min(W, H) / 16)));
+  const nx = Math.ceil(W / B), ny = Math.ceil(H / B), nb = nx * ny;
+  const hist = new Uint32Array(nb * 96);
+  const cnt = new Uint32Array(nb);
+  for (let y = 0; y < H; y++) {
+    const gy = (y / B) | 0;
+    let q = y * W;
+    for (let x = 0; x < W; x++, q++) {
+      if (blocked[q]) continue;
+      const gx = (x / B) | 0;
+      const bi = gy * nx + gx;
+      const k = bi * 96;
+      const o = q * 4;
       const r = data[o], g = data[o + 1], b = data[o + 2];
-      Xn[k] = ((i + 0.5) / nx) * 2 - 1;
-      Yn[k] = yn;
-      Yc[k] = 0.299 * r + 0.587 * g + 0.114 * b;
-      Cb[k] = -0.168736 * r - 0.331264 * g + 0.5 * b;
-      Cr[k] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
+      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+      hist[k + Math.min(31, (Y / 8) | 0)]++;
+      hist[k + 32 + Math.min(31, (cb / 8) | 0)]++;
+      hist[k + 64 + Math.min(31, (cr / 8) | 0)]++;
+      cnt[bi]++;
     }
   }
-  const med = (arr) => { const s = Float32Array.from(arr).sort(); return s[s.length >> 1]; };
-  const Y0 = med(Yc), Cb0 = med(Cb), Cr0 = med(Cr);
-  const fit = (pred) => {
-    const M = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-    const vY = [0, 0, 0], vB = [0, 0, 0], vR = [0, 0, 0];
-    let cnt = 0;
-    for (let t = 0; t < m; t++) {
-      if (!pred(t)) continue;
-      const bx = [1, Xn[t], Yn[t]];
-      for (let r = 0; r < 3; r++) {
-        for (let c = 0; c < 3; c++) M[r * 3 + c] += bx[r] * bx[c];
-        vY[r] += bx[r] * Yc[t]; vB[r] += bx[r] * Cb[t]; vR[r] += bx[r] * Cr[t];
-      }
-      cnt++;
-    }
-    if (cnt < m * 0.3) return null;
-    const pY = solve3(M, vY), pB = solve3(M, vB), pR = solve3(M, vR);
-    if (!pY || !pB || !pR) return null;
-    return { pY, pB, pR };
-  };
-  let model = fit((t) => {
-    const dcb = Cb[t] - Cb0, dcr = Cr[t] - Cr0;
-    return Math.abs(Yc[t] / Math.max(1, Y0) - 1) < 0.16 && dcb * dcb + dcr * dcr < 80;
-  });
-  if (!model) return null;
-  const inlier = (t) => {
-    const x = Xn[t], y = Yn[t];
-    const eY = Yc[t] - (model.pY[0] + model.pY[1] * x + model.pY[2] * y);
-    const eB = Cb[t] - (model.pB[0] + model.pB[1] * x + model.pB[2] * y);
-    const eR = Cr[t] - (model.pR[0] + model.pR[1] * x + model.pR[2] * y);
-    return Math.abs(eY) < Math.max(9, 0.1 * Y0) && eB * eB + eR * eR < 36;
-  };
-  const model2 = fit(inlier);
-  if (model2) model = model2;
-  return model;
+  const rY = new Float32Array(nb).fill(NaN), rB = new Float32Array(nb).fill(NaN), rR = new Float32Array(nb).fill(NaN);
+  const gY = [], gB = [], gR = [];
+  for (let i = 0; i < nb; i++) {
+    if (cnt[i] < 12) continue;
+    const k = i * 96;
+    const med = (off) => {
+      let acc = 0;
+      const half = cnt[i] / 2;
+      for (let t = 0; t < 32; t++) { acc += hist[k + off + t]; if (acc >= half) return t * 8 + 4; }
+      return 0;
+    };
+    rY[i] = med(0);
+    rB[i] = med(32) - 128;
+    rR[i] = med(64) - 128;
+    gY.push(rY[i]); gB.push(rB[i]); gR.push(rR[i]);
+  }
+  if (gY.length < 6) return null;
+  const gm = (arr) => { const s = Float32Array.from(arr).sort(); return s[s.length >> 1]; };
+  const mY = gm(gY), mB = gm(gB), mR = gm(gR);
+  for (let i = 0; i < nb; i++) if (isNaN(rY[i])) { rY[i] = mY; rB[i] = mB; rR[i] = mR; }
+  // Mediana espacial 7×7 (bordes replicados): el pie o la tarjeta pueden dominar algún
+  // bloque, pero no la mayoría de las 49 celdas de la ventana.
+  const bY = medianBlockGrid(rY, nx, ny, 3);
+  const bB = medianBlockGrid(rB, nx, ny, 3);
+  const bR = medianBlockGrid(rR, nx, ny, 3);
+  return { bY, bB, bR, nx, ny, B };
 }
 
-/**
- * Segmenta una región de suelo de la ortofoto (sin la referencia) y mide el pie que contiene.
- * Devuelve el mismo formato que measureFoot (más `score`) o null si no hay un pie claro.
- */
-function segmentFloorRegion(rect, rx0, ry0, rw, rh, S) {
-  const { data, width } = rect;
-  if (rw < 48 || rh < 48) return null;
-  const model = fitFloorColor(data, width, rx0, ry0, rw, rh);
-  if (!model) return null;
-
-  // Máscara bruta: crominancia distinta del suelo o luminancia muy distinta.
-  const m0 = new Uint8Array(rw * rh);
-  for (let y = 0; y < rh; y++) {
-    const yn = ((y + 0.5) / rh) * 2 - 1;
-    let o = ((ry0 + y) * width + rx0) * 4;
-    const k = y * rw;
-    for (let x = 0; x < rw; x++, o += 4) {
-      const xn = ((x + 0.5) / rw) * 2 - 1;
-      const yp = model.pY[0] + model.pY[1] * xn + model.pY[2] * yn;
-      const cbp = model.pB[0] + model.pB[1] * xn + model.pB[2] * yn;
-      const crp = model.pR[0] + model.pR[1] * xn + model.pR[2] * yn;
+/** Desviación de cada píxel válido respecto al fondo local del suelo (ratio + croma). */
+function floorDeviation(data, W, H, blocked, bg) {
+  const n = W * H;
+  const { bY, bB, bR, nx, ny, B } = bg;
+  const dev = new Float32Array(n);
+  const hd = new Uint32Array(256);
+  let valid = 0;
+  for (let y = 0; y < H; y++) {
+    const fy = Math.max(0, Math.min(ny - 1.001, (y + 0.5) / B - 0.5));
+    const y0 = fy | 0, y1 = Math.min(ny - 1, y0 + 1), wy = fy - y0;
+    let q = y * W;
+    for (let x = 0; x < W; x++, q++) {
+      if (blocked[q]) continue;
+      const fx = Math.max(0, Math.min(nx - 1.001, (x + 0.5) / B - 0.5));
+      const x0 = fx | 0, x1 = Math.min(nx - 1, x0 + 1), wx = fx - x0;
+      const i00 = y0 * nx + x0, i10 = y0 * nx + x1, i01 = y1 * nx + x0, i11 = y1 * nx + x1;
+      const w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy;
+      const Yb = bY[i00] * w00 + bY[i10] * w10 + bY[i01] * w01 + bY[i11] * w11;
+      const Bb = bB[i00] * w00 + bB[i10] * w10 + bB[i01] * w01 + bB[i11] * w11;
+      const Rb = bR[i00] * w00 + bR[i10] * w10 + bR[i01] * w01 + bR[i11] * w11;
+      const o = q * 4;
       const r = data[o], g = data[o + 1], b = data[o + 2];
       const Y = 0.299 * r + 0.587 * g + 0.114 * b;
       const cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
       const cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
-      const ratio = Y / Math.max(1, yp);
-      // Una sombra del suelo multiplica todos los canales por un factor: la crominancia
-      // esperada se escala con la luminancia y así la sombra no se confunde con el pie.
+      const ratio = Y / Math.max(1, Yb);
       const sh = ratio < 1 ? Math.max(0.35, ratio) : 1;
-      const dcb = cb - cbp * sh, dcr = cr - crp * sh;
-      const cd2 = dcb * dcb + dcr * dcr;
-      if (cd2 > 90 || ratio < 0.42 || ratio > 1.3 || (cd2 > 45 && (ratio < 0.8 || ratio > 1.22))) m0[k + x] = 1;
+      const dcb = cb - Bb * sh, dcr = cr - Rb * sh;
+      const d = Math.hypot((ratio - 1) * 45, Math.hypot(dcb, dcr));
+      dev[q] = d;
+      hd[Math.min(255, d | 0)]++;
+      valid++;
     }
   }
-  const m1 = closeMask(m0, rw, rh, Math.max(2, Math.round(0.4 * S)));
+  return { dev, hd, valid };
+}
 
-  // Componente mayor sin tocar el borde de la región (un pie cortado no se puede medir solo).
-  const label = new Int32Array(rw * rh);
-  const stack = new Int32Array(rw * rh);
-  const minArea = 30 * S * S;
-  let bestId = 0, bestArea = 0, next = 0, bestTouch = false;
-  for (let s = 0; s < rw * rh; s++) {
-    if (!m1[s] || label[s]) continue;
+/**
+ * Mide el mejor componente con forma de pie entre los candidatos de una máscara de
+ * primer plano (en la ortofoto completa). Valida tamaño, proporción y área; descarta los
+ * que tocan el borde de la foto o la referencia (cortados). Devuelve { best, rejected }.
+ */
+function measureFloorComponents(fgMask, blocked, W, H, S, validCount) {
+  const n = W * H;
+  const r = Math.max(2, Math.round(0.45 * S));
+  const closed = closeMask(fgMask, W, H, r);
+  for (let q = 0; q < n; q++) if (blocked[q]) closed[q] = 0;
+  const label = new Int32Array(n);
+  const stack = new Int32Array(n);
+  const minArea = 25 * 100 * S * S; // 25 cm²
+  const maxArea = 0.78 * validCount;
+  const comps = [];
+  let next = 0;
+  for (let s = 0; s < n; s++) {
+    if (!closed[s] || label[s]) continue;
     next++;
     let sp = 0;
     stack[sp++] = s;
     label[s] = next;
-    let area = 0, touch = false;
+    let area = 0, minX = W, maxX = 0, minY = H, maxY = 0, touch = false;
     while (sp) {
       const q = stack[--sp];
       area++;
-      const x = q % rw, y = (q / rw) | 0;
-      if (x === 0 || y === 0 || x === rw - 1 || y === rh - 1) touch = true;
-      if (x > 0 && m1[q - 1] && !label[q - 1]) { label[q - 1] = next; stack[sp++] = q - 1; }
-      if (x < rw - 1 && m1[q + 1] && !label[q + 1]) { label[q + 1] = next; stack[sp++] = q + 1; }
-      if (y > 0 && m1[q - rw] && !label[q - rw]) { label[q - rw] = next; stack[sp++] = q - rw; }
-      if (y < rh - 1 && m1[q + rw] && !label[q + rw]) { label[q + rw] = next; stack[sp++] = q + rw; }
+      const x = q % W, y = (q / W) | 0;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (x === 0 || y === 0 || x === W - 1 || y === H - 1) touch = true;
+      else if (blocked[q - 1] || blocked[q + 1] || blocked[q - W] || blocked[q + W]) touch = true;
+      if (x > 0 && closed[q - 1] && !label[q - 1]) { label[q - 1] = next; stack[sp++] = q - 1; }
+      if (x < W - 1 && closed[q + 1] && !label[q + 1]) { label[q + 1] = next; stack[sp++] = q + 1; }
+      if (y > 0 && closed[q - W] && !label[q - W]) { label[q - W] = next; stack[sp++] = q - W; }
+      if (y < H - 1 && closed[q + W] && !label[q + W]) { label[q + W] = next; stack[sp++] = q + W; }
     }
-    if (area >= minArea && area < rw * rh * 0.72 && area > bestArea) { bestArea = area; bestId = next; bestTouch = touch; }
+    if (area >= minArea * 0.75 && area <= maxArea) comps.push({ id: next, area, minX, maxX, minY, maxY, touch });
   }
-  if (!bestId) return null;
-
-  const m2 = new Uint8Array(rw * rh);
-  for (let q = 0; q < rw * rh; q++) if (label[q] === bestId) m2[q] = 1;
-  const outside = new Uint8Array(rw * rh);
-  let sp = 0;
-  const push = (q) => { if (!m2[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; } };
-  for (let x = 0; x < rw; x++) { push(x); push((rh - 1) * rw + x); }
-  for (let y = 0; y < rh; y++) { push(y * rw); push(y * rw + rw - 1); }
-  while (sp) {
-    const q = stack[--sp];
-    const x = q % rw, y = (q / rw) | 0;
-    if (x > 0) push(q - 1);
-    if (x < rw - 1) push(q + 1);
-    if (y > 0) push(q - rw);
-    if (y < rh - 1) push(q + rw);
+  comps.sort((a, b) => b.area - a.area);
+  let best = null, rejected = null;
+  const tries = Math.min(comps.length, 8);
+  for (let ci = 0; ci < tries; ci++) {
+    const c = comps[ci];
+    const bx0 = Math.max(0, c.minX - 1), bx1 = Math.min(W - 1, c.maxX + 1);
+    const by0 = Math.max(0, c.minY - 1), by1 = Math.min(H - 1, c.maxY + 1);
+    const cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
+    const m2 = new Uint8Array(cw * ch);
+    for (let y = by0; y <= by1; y++) {
+      const qrow = y * W + bx0, lrow = (y - by0) * cw;
+      for (let x = 0; x < cw; x++) if (label[qrow + x] === c.id) m2[lrow + x] = 1;
+    }
+    // Relleno de huecos de la componente (flood desde el borde del recorte)
+    const outside = new Uint8Array(cw * ch);
+    let sp = 0;
+    const push = (q) => { if (!m2[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; } };
+    for (let x = 0; x < cw; x++) { push(x); push((ch - 1) * cw + x); }
+    for (let y = 0; y < ch; y++) { push(y * cw); push(y * cw + cw - 1); }
+    while (sp) {
+      const q = stack[--sp];
+      const x = q % cw, y = (q / cw) | 0;
+      if (x > 0) push(q - 1);
+      if (x < cw - 1) push(q + 1);
+      if (y > 0) push(q - cw);
+      if (y < ch - 1) push(q + cw);
+    }
+    const mask = new Uint8Array(cw * ch);
+    for (let q = 0; q < cw * ch; q++) if (m2[q] || !outside[q]) mask[q] = 1;
+    const res = measureMask(mask, cw, ch, S, bx0, by0, c.touch);
+    if (!res.ok) continue;
+    if (c.touch) { if (!rejected) rejected = { ok: false, reason: 'edge', lengthCm: res.lengthCm }; continue; }
+    if (res.lengthCm < 15 || res.lengthCm > 36) { if (!rejected) rejected = { ok: false, reason: 'size', lengthCm: res.lengthCm }; continue; }
+    const widthCm = res.areaCm2 / res.lengthCm;
+    if (widthCm < 4.5 || widthCm > 17 || res.aspect < 1.7 || res.aspect > 6.5) { if (!rejected) rejected = { ok: false, reason: 'shape', lengthCm: res.lengthCm }; continue; }
+    if (res.areaCm2 < 35 || res.areaCm2 > 520) { if (!rejected) rejected = { ok: false, reason: 'shape', lengthCm: res.lengthCm }; continue; }
+    const score = 1 - Math.abs(res.aspect - 2.85) * 0.05 + Math.min(0.25, res.areaCm2 / 900);
+    const confidence = (res.aspect >= 2.0 && res.aspect <= 4.2 && res.areaCm2 >= 70 && res.areaCm2 <= 420
+      && res.lengthCm >= 17 && res.lengthCm <= 35) ? 'alta' : 'media';
+    const cand = { ...res, confidence, score, touchingEdge: false, reason: null };
+    if (!best || cand.score > best.score) best = cand;
   }
-  const mask = new Uint8Array(rw * rh);
-  for (let q = 0; q < rw * rh; q++) if (m2[q] || !outside[q]) mask[q] = 1;
-
-  const res = measureMask(mask, rw, rh, S, rx0, ry0, bestTouch);
-  if (!res.ok || res.touchingEdge) return null;
-  // Un pie (o plantilla) mide entre 15 y 36 cm, con 4,5–17 cm de ancho medio.
-  if (res.lengthCm < 15 || res.lengthCm > 36) return { ok: false, reason: 'size', lengthCm: res.lengthCm };
-  const widthCm = res.areaCm2 / res.lengthCm;
-  if (widthCm < 4.5 || widthCm > 17 || res.aspect < 1.7 || res.aspect > 6.5) return { ok: false, reason: 'shape', lengthCm: res.lengthCm };
-  if (res.areaCm2 < 35 || res.areaCm2 > 520) return { ok: false, reason: 'shape', lengthCm: res.lengthCm };
-  const score = 1 - Math.abs(res.aspect - 2.8) * 0.05 + Math.min(0.2, bestArea / (rw * rh));
-  return { ...res, confidence: 'media', score };
+  return { best, rejected };
 }
 
 /**
- * Mide el pie (o una plantilla) apoyado en el SUELO junto a la referencia (tarjeta o folio),
- * a partir de la ortofoto ampliada. Prueba el lado derecho (convención) y el izquierdo.
- * Best-effort: si algo no cuadra devuelve { ok: false } y la interfaz usa los puntos manuales.
+ * Máscara de primer plano por bordes (segunda pista): siluetas cerradas sobre bordes de
+ * luminancia, por si el calcetín o el pie tienen un color parecido al suelo. Devuelve
+ * Uint8Array (1 = dentro de una silueta cerrada y fuera de la referencia) o null.
+ */
+function edgeForegroundMask(data, W, H, blocked) {
+  const n = W * H;
+  const luma = new Float32Array(n);
+  for (let i = 0, o = 0; i < n; i++, o += 4) luma[i] = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+  const mag = new Float32Array(n);
+  const hist = new Uint32Array(256);
+  for (let y = 1; y < H - 1; y++) {
+    const row = y * W;
+    for (let x = 1; x < W - 1; x++) {
+      const i = row + x;
+      const gx = luma[i + 1] - luma[i - 1] + 0.5 * (luma[i + 1 - W] - luma[i - 1 - W] + luma[i + 1 + W] - luma[i - 1 + W]);
+      const gy = luma[i + W] - luma[i - W] + 0.5 * (luma[i + W + 1] - luma[i - W + 1] + luma[i + W - 1] - luma[i - W - 1]);
+      const m = Math.abs(gx) + Math.abs(gy);
+      mag[i] = m;
+      hist[Math.min(255, m | 0)]++;
+    }
+  }
+  let acc = 0, p90 = 0, p99 = 0;
+  const total = (W - 2) * (H - 2);
+  for (let t = 0; t < 256; t++) {
+    acc += hist[t];
+    if (!p90 && acc >= total * 0.9) p90 = t;
+    if (acc >= total * 0.99) { p99 = t; break; }
+  }
+  const T = Math.max(22, Math.min(90, Math.max(p90 * 2.2, p99 * 0.55)));
+  const edge = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (mag[i] > T) edge[i] = 1;
+  const dil = boxOp(edge, W, H, 1, true);
+  const outside = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  let sp = 0;
+  const push = (q) => { if (!outside[q] && !dil[q]) { outside[q] = 1; stack[sp++] = q; } };
+  for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
+  for (let q = 0; q < n; q++) {
+    if (blocked[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; }
+  }
+  while (sp) {
+    const q = stack[--sp];
+    const x = q % W, y = (q / W) | 0;
+    if (x > 0) push(q - 1);
+    if (x < W - 1) push(q + 1);
+    if (y > 0) push(q - W);
+    if (y < H - 1) push(q + W);
+  }
+  const mask = new Uint8Array(n);
+  let count = 0;
+  for (let q = 0; q < n; q++) if (!outside[q] && !blocked[q]) { mask[q] = 1; count++; }
+  return count ? mask : null;
+}
+
+/**
+ * Mide el pie (o la plantilla de un zapato) apoyado en el SUELO en cualquier punto de la
+ * foto respecto a la referencia (tarjeta/DNI o folio al lado). Con vista dinámica la
+ * ortofoto cubre toda la foto; primero con un modelo robusto del color del suelo en toda
+ * la escena y, si no encuentra pie, con siluetas por borde (calcetines de color parecido).
+ * Best-effort: si algo no cuadra devuelve { ok: false } y la interfaz usa puntos manuales.
  */
 export function measureFloorFoot(rect, cal) {
   if (cal.mode !== 'card' && cal.mode !== 'beside') return { ok: false };
-  const { S, vx0, vw, vh, refW, outW } = cal;
-  const ry0 = Math.round(2 * S);
-  const rh = Math.round((vh - 4) * S);
-  const gap = 2.5; // mm de margen respecto a la referencia
-  const spans = [
-    [(refW + gap - vx0) * S, (vw - 2) * S], // derecha de la referencia
-    [2 * S, (-gap - vx0) * S],              // izquierda de la referencia
-  ];
-  let best = null;
-  let rejected = null;
-  for (const [a, b] of spans) {
-    const rx0 = Math.max(0, Math.round(a));
-    const rx1 = Math.min(outW, Math.round(b));
-    if (rx1 - rx0 < 40 * S) continue;
-    const r = segmentFloorRegion(rect, rx0, ry0, rx1 - rx0, rh, S);
-    if (!r) continue;
-    if (r.ok === false) { if (!rejected) rejected = r; continue; }
-    if (!best || r.score > best.score) best = r;
+  const S = cal.S;
+  const W = rect.width, H = rect.height;
+  const data = rect.data;
+  const valid = rect.valid || null;
+  const n = W * H;
+  // Píxeles no utilizables: fuera de la foto (vista dinámica) o la propia referencia.
+  const blocked = new Uint8Array(n);
+  const mg = Math.round(2 * S);
+  const cx0 = Math.max(0, Math.floor(cal.x0) - mg), cx1 = Math.min(W - 1, Math.ceil(cal.x1) + mg);
+  const cy0 = Math.max(0, Math.floor(cal.y0) - mg), cy1 = Math.min(H - 1, Math.ceil(cal.y1) + mg);
+  let validCount = 0;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const inCardY = y >= cy0 && y <= cy1;
+    for (let x = 0; x < W; x++) {
+      const q = row + x;
+      if ((valid && !valid[q]) || (inCardY && x >= cx0 && x <= cx1)) blocked[q] = 1;
+      else validCount++;
+    }
   }
-  if (!best) return rejected || { ok: false };
-  return best;
+  if (validCount < 3000) return { ok: false };
+  // Fondo local del suelo por bloques (mediana + filtro espacial): robusto a luz desigual,
+  // viñeteo, vetas y juntas; el pie y la tarjeta quedan fuera del modelo.
+  const bg = floorBackgroundModel(data, W, H, blocked);
+  if (!bg) return { ok: false };
+  const { dev, hd } = floorDeviation(data, W, H, blocked, bg);
+  const thr = Math.max(9, otsuThreshold(hd, validCount));
+  // Corte algo por encima del 0.8·umbral: las sombras del pie (suelo oscurecido ~25 %,
+  // mismo tono) quedan por debajo y no alargan la máscara.
+  const cut = Math.max(11, thr * 0.84);
+  const fg0 = new Uint8Array(n);
+  for (let q = 0; q < n; q++) if (!blocked[q] && dev[q] > cut) fg0[q] = 1;
+  const r1 = measureFloorComponents(fg0, blocked, W, H, S, validCount);
+  if (r1.best) return r1.best;
+  // Segunda pista: siluetas cerradas por bordes (calcetín o pie del mismo color que el suelo).
+  const edgeMask = edgeForegroundMask(data, W, H, blocked);
+  if (edgeMask) {
+    const r2 = measureFloorComponents(edgeMask, blocked, W, H, S, validCount);
+    if (r2.best) return r2.best;
+  }
+  return r1.rejected || { ok: false };
 }
 
-/** Marcadores por defecto (modo manual), separados 24 cm. En tarjeta: a su derecha. */
+/** Marcadores por defecto (modo manual), separados 24 cm: al lado de la referencia con
+ * más sitio libre en la ortofoto (en tarjeta, convención a su derecha). */
 export function defaultMarkers(cal) {
   const half = 120 * cal.S; // 12 cm = 120 mm a cada lado → 24 cm entre puntos
-  if (cal.mode === 'card') {
-    // Junto a la tarjeta y en paralelo a su lado largo (convención: pie a la derecha).
-    const cx = (cal.refW + 12 + 52 - cal.vx0) * cal.S;
-    const cy = (cal.refH / 2 - cal.vy0) * cal.S;
+  if (cal.mode === 'card' || cal.mode === 'beside') {
+    const rightSpace = (cal.vx0 + cal.vw) - cal.refW;
+    const leftSpace = -cal.vx0;
+    let xmm;
+    if (rightSpace >= 130) xmm = cal.refW + Math.min(rightSpace - 20, 70);
+    else if (leftSpace >= 130) xmm = -Math.min(leftSpace - 20, 70);
+    else xmm = cal.refW / 2;
+    const cx = Math.min(cal.outW - 4, Math.max(4, (xmm - cal.vx0) * cal.S));
+    const cy = Math.min(cal.outH - 4, Math.max(4, (cal.refH / 2 - cal.vy0) * cal.S));
     return {
       heel: { x: cx, y: Math.min(cal.outH - 4, cy + half) },
       toe: { x: cx, y: Math.max(4, cy - half) },

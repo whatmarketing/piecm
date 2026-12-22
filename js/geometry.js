@@ -51,7 +51,7 @@ export function applyH(H, x, y) {
  * H va de coordenadas de salida (px) a coordenadas de la imagen original (px).
  * Devuelve { data, width, height } (RGBA). Fuera de la imagen rellena con `fill`.
  */
-export function warp(srcImageData, H, outW, outH, fill = [22, 24, 21]) {
+export function warp(srcImageData, H, outW, outH, fill = [22, 24, 21], validOut = null) {
   const sw = srcImageData.width;
   const sh = srcImageData.height;
   const src = srcImageData.data;
@@ -59,17 +59,20 @@ export function warp(srcImageData, H, outW, outH, fill = [22, 24, 21]) {
   const h0 = H[0], h1 = H[1], h2 = H[2], h3 = H[3], h4 = H[4], h5 = H[5], h6 = H[6], h7 = H[7], h8 = H[8];
   const maxX = sw - 1, maxY = sh - 1;
   let o = 0;
+  let vi = 0;
   for (let y = 0; y < outH; y++) {
     const bx = h1 * y + h2, by = h4 * y + h5, bw = h7 * y + h8;
     const ax = h0, ay = h3, aw = h6;
-    for (let x = 0; x < outW; x++, o += 4) {
+    for (let x = 0; x < outW; x++, o += 4, vi++) {
       const w = aw * x + bw;
       const sx = (ax * x + bx) / w;
       const sy = (ay * x + by) / w;
       if (!(sx >= 0 && sy >= 0 && sx <= maxX && sy <= maxY)) {
         out[o] = fill[0]; out[o + 1] = fill[1]; out[o + 2] = fill[2]; out[o + 3] = 255;
+        if (validOut) validOut[vi] = 0;
         continue;
       }
+      if (validOut) validOut[vi] = 1;
       const x0 = sx | 0, y0 = sy | 0;
       const x1 = x0 < maxX ? x0 + 1 : maxX;
       const y1 = y0 < maxY ? y0 + 1 : maxY;

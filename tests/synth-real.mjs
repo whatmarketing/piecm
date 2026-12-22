@@ -215,7 +215,8 @@ export function renderRealisticScene(opts = {}) {
     height = 1000, tilt = 15, yaw = 0, roll = 0, f = 1200, lookAt = null,
     cardStyle = 'dni', floor = 'wood', noise = 9, blur = 1,
     lighting = [0.12, -0.1], glare = null, shadowBand = null,
-    foot = { len: 266, angleDeg: 5, gap: 14 }, footSide = 1, seed = 3,
+    foot = { len: 266, angleDeg: 5, gap: 14 }, footSide = 1, footCenter = null,
+    footStyle = 'skin', seed = 3,
   } = opts;
   const W = paper.widthMm, H = paper.heightMm;
   const corners = projectPaper({ imgW, imgH, paper, height, tilt, yaw, roll, f, lookAt });
@@ -224,8 +225,13 @@ export function renderRealisticScene(opts = {}) {
 
   // Pie en coordenadas del mundo (mm), a la derecha (footSide=1) o izquierda (-1) de la referencia.
   const footLen = foot ? foot.len : 0;
-  const fc = foot ? [W / 2 + footSide * (W / 2 + foot.gap + 50), H / 2] : null;
+  const fc = foot ? (footCenter || [W / 2 + footSide * (W / 2 + foot.gap + 50), H / 2]) : null;
   const ang = foot ? (foot.angleDeg * Math.PI) / 180 : 0;
+  const FOOT_STYLES = {
+    skin: [221, 170, 138], light: [236, 192, 160], dark: [150, 102, 72],
+    sockW: [240, 240, 236], sockK: [40, 40, 44], sockG: [152, 154, 157],
+  };
+  const footRGB = FOOT_STYLES[footStyle] || FOOT_STYLES.skin;
   const ca = Math.cos(ang), sa = Math.sin(ang);
   const inFoot = (x, y) => {
     if (!foot) return false;
@@ -276,7 +282,7 @@ export function renderRealisticScene(opts = {}) {
       if (foot && inFoot(mmx + 4, mmy - 4) && !inFoot(mmx, mmy)) { r *= 0.74; g *= 0.74; b *= 0.76; }
       if (inFoot(mmx, mmy)) {
         const sh = 0.9 + 0.1 * Math.cos((mmx - fc[0]) / 30);
-        r = 221 * sh; g = 170 * sh; b = 138 * sh;
+        r = footRGB[0] * sh; g = footRGB[1] * sh; b = footRGB[2] * sh;
       }
       // luz desigual + viñeteo
       const vx = px / imgW - 0.5, vy = py / imgH - 0.5;
