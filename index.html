@@ -289,7 +289,7 @@
         </div>
         <p class="hint-line">
           <svg class="icon icon-sm" aria-hidden="true"><use href="#i-info"/></svg>
-          Si la referencia no está vertical en la foto, cámbialo abajo: afecta al tamaño real.
+          <span>Si la referencia no está vertical en la foto, cámbialo abajo: afecta al tamaño real.</span>
         </p>
         <div class="adjust-actions">
           <div class="orient-block">
@@ -341,7 +341,7 @@
         </div>
         <div class="banner" id="measureBanner" hidden></div>
 
-        <div class="stage-wrap">
+        <div class="stage-wrap" id="measureStageWrap">
           <div class="canvas-wrap" id="measureWrap">
             <canvas id="measureCanvas"></canvas>
             <button class="handle handle-heel" id="handleHeel" type="button" aria-label="Punto del talón. Arrastra o usa las flechas para ajustar.">
@@ -353,10 +353,14 @@
               <span class="handle-tag">Punta</span>
             </button>
           </div>
+          <div class="loupe" id="measureLoupe" hidden>
+            <canvas id="measureLoupeCanvas" width="156" height="156"></canvas>
+            <span class="loupe-cross" aria-hidden="true"></span>
+          </div>
         </div>
         <p class="hint-line">
           <svg class="icon icon-sm" aria-hidden="true"><use href="#i-hand"/></svg>
-          La foto se endereza sobre el plano del suelo: el pie y la referencia aparecen a escala real en cualquier posición. Arrastra <strong>Talón</strong> y <strong>Punta</strong> si quieres corregir la detección.
+          <span>La foto se endereza sobre el plano del suelo: el pie y la referencia aparecen a escala real en cualquier posición. Arrastra <strong>Talón</strong> y <strong>Punta</strong> si quieres corregir la detección: al arrastrar se abre una <strong>lupa</strong> para afinar en el borde del pie.</span>
         </p>
 
         <div class="measure-actions">

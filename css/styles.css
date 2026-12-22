@@ -487,6 +487,7 @@ h1, h2, h3, p, ol, ul, figure { margin-top: 0; }
   margin: 0 2px 14px; font-size: 12.5px; line-height: 1.48; color: var(--muted);
 }
 .hint-line .icon { margin-top: 1px; color: var(--muted); }
+.hint-line > span { min-width: 0; }
 .hint-line strong { color: var(--text-2); font-weight: 620; }
 
 /* ───────────── Ajustar folio ───────────── */

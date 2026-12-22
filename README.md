@@ -66,7 +66,7 @@ En el ordenador se puede probar todo el flujo con **«Usar una foto»** (no requ
 1. **Elige la referencia en Inicio**: «Folio» (A4, Carta o A3) o «Tarjeta o DNI» (sin folio). Con folio, elige si el pie va **sobre el folio** o **al lado del folio**.
 2. **Abre la cámara** (o «Usar una foto»), sujeta el móvil paralelo al suelo y encuadra la referencia y el pie completo **juntos, en la posición que quieras** (sirve también la plantilla de un zapato que ya te vaya bien). En modo DNI la cámara dibuja en directo el contorno de la tarjeta cuando la ve («Tarjeta detectada»): apunta y dispara.
 3. **Medición directa**: si la tarjeta/DNI (o el folio) se detecta y el pie se mide solo, al disparar o cargar la foto pasas **directo a la medición**. Si no, se abre el ajuste con las 4 esquinas detectadas (lupa incluida).
-4. **Revisa la medición**: la ortofoto muestra el plano del suelo a escala real, la regla en cm, la referencia recuadrada y los puntos de talón y punta. Arrastra los puntos si quieres corregir; la talla y la tabla se actualizan al momento.
+4. **Revisa la medición**: la ortofoto muestra el plano del suelo a escala real, la regla en cm, la referencia recuadrada y los puntos de talón y punta. Arrastra los puntos si quieres corregir: al arrastrar (o mover con las flechas) se abre una **lupa** sobre el punto con la ortofoto ampliada y la línea talón–punta, igual que la lupa de esquinas del ajuste; la talla y la tabla se actualizan al momento.
 5. **¿Tienes un zapato que ya te va bien?** Pulsa la tarjeta «¿Tienes un zapato que ya te va bien?» en Inicio, elige la talla que pone dentro del zapato y verás el rango de longitud de pie equivalente.
 
 La app se puede instalar como PWA y funciona sin conexión (service worker).

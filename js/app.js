@@ -26,6 +26,7 @@ const els = {
   btnAdjustBack: $('btnAdjustBack'), adjustTitle: $('adjustTitle'), adjustSub: $('adjustSub'), adjustBanner: $('adjustBanner'),
   adjustStageWrap: $('adjustStageWrap'), adjustWrap: $('adjustWrap'), adjustCanvas: $('adjustCanvas'),
   quadPoly: $('quadPoly'), loupe: $('loupe'), loupeCanvas: $('loupeCanvas'), orientGroup: $('orientGroup'),
+  measureStageWrap: $('measureStageWrap'), measureLoupe: $('measureLoupe'), measureLoupeCanvas: $('measureLoupeCanvas'),
   btnRedetect: $('btnRedetect'), btnProcess: $('btnProcess'),
   btnMeasureBack: $('btnMeasureBack'), measureTitle: $('measureTitle'), resCm: $('resCm'),
   resSize: $('resSize'), resRange: $('resRange'), resConfidence: $('resConfidence'),
@@ -1037,6 +1038,7 @@ function updateReadout({ scroll = false } = {}) {
 
 function renderMeasure() {
   const { cal, rect } = state;
+  hideMeasureLoupe();
 
   // Base cacheada: ortofoto + regla y cuadrícula (solo se redibuja la línea al arrastrar).
   const base = document.createElement('canvas');
@@ -1164,24 +1166,78 @@ function moveMarkerToEvent(e, which) {
   setManualAndRefresh();
 }
 
+/** Lupa de la pantalla de medición: muestra la ortofoto ampliada alrededor del punto que
+ * se arrastra (talón o punta), con la línea de medición, para afinar en el borde del pie. */
+function updateMeasureLoupe(which) {
+  const cal = state.cal;
+  if (!cal || !state.baseCanvas || !state.markers) return;
+  const p = state.markers[which];
+  const r = els.measureCanvas.getBoundingClientRect();
+  const stageRect = els.measureStageWrap.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const lc = els.measureLoupeCanvas;
+  const lctx = lc.getContext('2d');
+  // ~30 px CSS alrededor del punto, igual que la lupa de esquinas.
+  const halfOrtho = Math.max(4, (15 * cal.outW) / r.width);
+  lctx.imageSmoothingEnabled = true;
+  lctx.fillStyle = '#0b0d0c';
+  lctx.fillRect(0, 0, lc.width, lc.height);
+  lctx.drawImage(state.baseCanvas, p.x - halfOrtho, p.y - halfOrtho, halfOrtho * 2, halfOrtho * 2, 0, 0, lc.width, lc.height);
+  // Línea talón–punta y punto del marcador sobre la lupa.
+  const other = state.markers[which === 'heel' ? 'toe' : 'heel'];
+  const scale = lc.width / (halfOrtho * 2);
+  const toL = (x, y) => [(x - (p.x - halfOrtho)) * scale, (y - (p.y - halfOrtho)) * scale];
+  const [ox, oy] = toL(other.x, other.y);
+  lctx.strokeStyle = 'rgba(255, 107, 61, 0.92)';
+  lctx.lineWidth = 2;
+  lctx.beginPath();
+  lctx.moveTo(lc.width / 2, lc.height / 2);
+  lctx.lineTo(ox, oy);
+  lctx.stroke();
+  lctx.fillStyle = '#ff6b3d';
+  lctx.beginPath();
+  lctx.arc(lc.width / 2, lc.height / 2, 3.5, 0, Math.PI * 2);
+  lctx.fill();
+  // Posición: encima del punto si cabe; si no, debajo; siempre dentro de la ventana.
+  const hxV = r.left + ((p.x + 0.5) / cal.outW) * r.width;
+  const hyV = r.top + ((p.y + 0.5) / cal.outH) * r.height;
+  const R = 84;
+  let lxV = clamp(hxV, R + 4, window.innerWidth - R - 4);
+  let lyV = hyV - 126;
+  if (lyV - R < 8) lyV = hyV + 126;
+  lyV = clamp(lyV, R + 6, window.innerHeight - R - 6);
+  els.measureLoupe.style.left = `${lxV - stageRect.left}px`;
+  els.measureLoupe.style.top = `${lyV - stageRect.top}px`;
+  els.measureLoupe.hidden = false;
+}
+
+let measureLoupeTimer = 0;
+function hideMeasureLoupe() {
+  els.measureLoupe.hidden = true;
+}
+
 function bindMarkerEvents(el, which) {
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     e.preventDefault();
+    clearTimeout(measureLoupeTimer);
     el.setPointerCapture?.(e.pointerId);
     el.focus({ preventScroll: true });
     state.dragMarker = which;
     el.classList.add('is-dragging');
     moveMarkerToEvent(e, which);
+    updateMeasureLoupe(which);
   });
   el.addEventListener('pointermove', (e) => {
     if (state.dragMarker !== which) return;
     moveMarkerToEvent(e, which);
+    updateMeasureLoupe(which);
   });
   const end = () => {
     if (state.dragMarker !== which) return;
     state.dragMarker = null;
     el.classList.remove('is-dragging');
+    hideMeasureLoupe();
   };
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
@@ -1199,6 +1255,9 @@ function bindMarkerEvents(el, which) {
     state.markers[which].x = clamp(state.markers[which].x + dx * step, 0, state.cal.outW - 1);
     state.markers[which].y = clamp(state.markers[which].y + dy * step, 0, state.cal.outH - 1);
     setManualAndRefresh();
+    updateMeasureLoupe(which);
+    clearTimeout(measureLoupeTimer);
+    measureLoupeTimer = setTimeout(hideMeasureLoupe, 1200);
   });
 }
 
