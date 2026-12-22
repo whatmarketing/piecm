@@ -5,9 +5,11 @@ import {
   detectQuadFromPixels, refineQuad, computeCalibration, rectify, measureFoot,
   defaultMarkers, distanceCm, PAPER_PRESETS, CARD_REF, defaultQuadFor,
   detectCardFromPixels, refineQuadGradient, refineCardQuad, measureFloorFoot, chooseCardCandidate,
+  cardOrientationInfo,
 } from '../js/vision.js';
 import { homography, applyH, dist } from '../js/geometry.js';
 import { sizeForLength, formatCm, guideRanges, SIZE_GUIDE } from '../js/sizes.js';
+import { renderRealisticScene } from './synth-real.mjs';
 
 const PAPER = PAPER_PRESETS.a4;
 
@@ -471,6 +473,22 @@ function detectCardInImage(img, opts = {}) {
   const m = defaultMarkers(cal);
   check('separación 24 cm', Math.abs(distanceCm(m.heel, m.toe, cal.S) - 24) < 0.01, `${distanceCm(m.heel, m.toe, cal.S).toFixed(2)} cm`);
   check('dentro del lienzo', [m.heel, m.toe].every((p) => p.x >= 0 && p.x <= cal.outW && p.y >= 0 && p.y <= cal.outH));
+}
+
+// ── Orientación de la referencia con perspectiva fuerte ──
+{
+  console.log('Orientación con perspectiva fuerte');
+  // DNI con el lado largo apuntando a la cámara a 55°: en la foto el lado largo se ve más
+  // corto que el corto, pero la orientación real debe deducirse por homografía (no por
+  // comparar lados en la imagen, que daría escala ×1,585 y un pie de ~42 cm).
+  for (const yaw of [0, 90]) {
+    const img = renderRealisticScene({ cardStyle: 'dni', floor: 'wood', tilt: 55, yaw, height: 1000 });
+    const info = cardOrientationInfo(img.corners, img.width, img.height, 85.6 / 54);
+    const cal = computeCalibration(img.corners, CARD_REF, { mode: 'card', imgW: img.width, imgH: img.height });
+    const m = measureFloorFoot(rectify(img, cal), cal);
+    check(`tilt 55° yaw ${yaw}: orientación correcta`, info.rotated === (yaw === 90) && info.confident, `rotated=${info.rotated} ratio=${info.ratio.toFixed(2)}`);
+    check(`tilt 55° yaw ${yaw}: pie ~26,6 cm`, m.ok && Math.abs(m.lengthCm - 26.6) < 0.6, m.ok ? `${m.lengthCm.toFixed(2)} cm` : JSON.stringify(m));
+  }
 }
 
 // ── Guía de tallas ──

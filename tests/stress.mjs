@@ -1,6 +1,6 @@
 // Estrés del detector de tarjeta/DNI con escenas tipo foto de móvil.
 // Ejecutar: bun tests/stress.mjs [índice]
-import { CARD_REF, detectCardFromPixels, refineQuadGradient, refineCardQuad, computeCalibration, rectify, measureFloorFoot, chooseCardCandidate } from '../js/vision.js';
+import { CARD_REF, detectCardFromPixels, refineQuadGradient, refineCardQuad, computeCalibration, rectify, measureFloorFoot, chooseCardCandidate, cardOrientationInfo } from '../js/vision.js';
 import { dist } from '../js/geometry.js';
 import { renderRealisticScene, downscale, A4 } from './synth-real.mjs';
 
@@ -70,13 +70,17 @@ export function runScene(scene, opts = {}) {
   const chosen = pick && pick.found ? pick.candidate : det.found ? det.candidates[0] : null;
   const corners = chosen ? chosen.corners : null;
   const errs = corners ? cornerErrors(corners, img.corners) : null;
-  let foot = null;
+  let foot = null, orientOk = null;
   if (corners) {
-    const cal = computeCalibration(corners, scene.opts.paper || CARD_REF, { mode: 'card', imgW: img.width, imgH: img.height });
+    const ref = scene.opts.paper || CARD_REF;
+    const cal = computeCalibration(corners, ref, { mode: 'card', imgW: img.width, imgH: img.height });
     const rect = rectify(img, cal);
     foot = measureFloorFoot(rect, cal);
+    const aspect = Math.max(ref.widthMm, ref.heightMm) / Math.min(ref.widthMm, ref.heightMm);
+    const truthOrient = cardOrientationInfo(img.corners, img.width, img.height, aspect).rotated;
+    orientOk = cal.rotated === truthOrient;
   }
-  return { img, det, chosen, picked: pick, errs, foot };
+  return { img, det, chosen, picked: pick, errs, foot, orientOk };
 }
 
 // Ejecución directa
@@ -100,8 +104,9 @@ if (import.meta.main) {
       const maxErr = Math.max(...r.errs);
       const footOk = !hasFoot || (r.foot && r.foot.ok && Math.abs(r.foot.lengthCm - (sc.opts.foot?.len ?? 266) / 10) < 1.2);
       const selOk = !hasFoot || (r.picked && r.picked.found && r.picked.verified);
-      status = maxErr < 2.5 && footOk && selOk ? 'ok' : (maxErr < 3.2 ? 'ok?' : 'FALLO');
-      detail = `error máx ${maxErr.toFixed(2)} px [${r.errs.map((e) => e.toFixed(1)).join(', ')}] · ref=${r.det.refined} · ${r.det.ms.toFixed(0)} ms`;
+      const orientOk = r.orientOk !== false;
+      status = maxErr < 2.5 && footOk && selOk && orientOk ? 'ok' : (maxErr < 3.2 ? 'ok?' : 'FALLO');
+      detail = `error máx ${maxErr.toFixed(2)} px [${r.errs.map((e) => e.toFixed(1)).join(', ')}] · ref=${r.det.refined} · ${r.det.ms.toFixed(0)} ms${orientOk ? '' : ' · ORIENTACIÓN MAL'}`;
       if (r.foot && r.foot.ok) detail += ` · pie ${r.foot.lengthCm.toFixed(1)} cm`;
       else if (r.foot) detail += ' · pie no auto';
       const truthFoot = sc.opts.foot?.len ?? 266;

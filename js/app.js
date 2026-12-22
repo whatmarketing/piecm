@@ -2,7 +2,7 @@
 import {
   PAPER_PRESETS, CARD_REF, detectPaperQuad, detectCardQuad, detectCardFromPixels, defaultQuadFor,
   computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm,
-  chooseCardCandidate,
+  chooseCardCandidate, cardOrientationInfo,
 } from './vision.js';
 import { orderQuad, isConvexQuad, polygonArea, dist } from './geometry.js';
 import { SIZE_GUIDE, guideRanges, sizeForLength, formatCm, formatRange } from './sizes.js';
@@ -610,6 +610,11 @@ async function loadFile(file) {
 
 function autoRotate(corners) {
   const c = orderQuad(corners);
+  if (state.source && state.source.w > 0 && state.source.h > 0) {
+    const ref = reference();
+    const aspect = Math.max(ref.widthMm, ref.heightMm) / Math.min(ref.widthMm, ref.heightMm);
+    return cardOrientationInfo(c, state.source.w, state.source.h, aspect).rotated;
+  }
   const horiz = dist(c[0], c[1]) + dist(c[3], c[2]);
   const vert = dist(c[0], c[3]) + dist(c[1], c[2]);
   return horiz > vert;
@@ -1076,15 +1081,46 @@ function renderMeasure() {
   } else {
     showBanner(els.measureBanner, null);
   }
+  maybeWarnLength();
+}
+
+/** Aviso si la longitud medida es imposible para un pie: casi siempre indica que la
+ * tarjeta/folio está girada 90° (escala ×1,585 o ×1,414) o que los puntos no están en el pie. */
+function maybeWarnLength() {
+  const { cm } = currentReading();
+  if (cm > 34 || cm < 14) {
+    showBanner(els.measureBanner, `<strong>La medida (${formatCm(cm)} cm) parece fuera de lo normal.</strong> Comprueba que «Talón» y «Punta» caen en los extremos del pie y que la referencia no está girada: pulsa «${state.useCard ? 'Girar 90°' : 'Girar folio 90°'}» o repite la foto desde arriba.`);
+  }
 }
 
 function applyCalibration(rotate, { keepMarkers = false } = {}) {
-  const cal = computeCalibration(state.corners, reference(), {
-    rotate, mode: placementMode(), imgW: state.source.w, imgH: state.source.h,
-  });
-  const rect = rectify(state.source.data, cal);
-  // Segmentación automática del pie: sobre el folio, o en el suelo junto a la referencia.
-  const m = cal.mode === 'on' ? measureFoot(rect, cal) : measureFloorFoot(rect, cal);
+  const ref = reference();
+  const mode = placementMode();
+  const opts = { mode, imgW: state.source.w, imgH: state.source.h };
+  const measureWith = (cal) => {
+    const rect = rectify(state.source.data, cal);
+    // Segmentación automática del pie: sobre el folio, o en el suelo junto a la referencia.
+    const m = cal.mode === 'on' ? measureFoot(rect, cal) : measureFloorFoot(rect, cal);
+    return { rect, m };
+  };
+  const scoreOf = (mm) => (mm.ok ? (mm.confidence === 'alta' ? 2 : 1) + (mm.score || 0) : -1);
+  let cal, rect, m;
+  if (rotate === undefined) {
+    // Orientación geométrica (perspectiva incluida). Si es dudosa o el pie no se mide con
+    // ella, se prueba la otra orientación y se elige la que da una medición válida/mejor.
+    const aspect = Math.max(ref.widthMm, ref.heightMm) / Math.min(ref.widthMm, ref.heightMm);
+    const info = cardOrientationInfo(orderQuad(state.corners), state.source.w, state.source.h, aspect);
+    cal = computeCalibration(state.corners, ref, { ...opts, rotate: info.rotated });
+    ({ rect, m } = measureWith(cal));
+    if (!m.ok || !info.confident) {
+      const cal2 = computeCalibration(state.corners, ref, { ...opts, rotate: !info.rotated });
+      const r2 = measureWith(cal2);
+      if (r2.m.ok && (!m.ok || scoreOf(r2.m) > scoreOf(m))) { cal = cal2; rect = r2.rect; m = r2.m; }
+    }
+  } else {
+    cal = computeCalibration(state.corners, ref, { ...opts, rotate });
+    ({ rect, m } = measureWith(cal));
+  }
   state.cal = cal;
   state.rect = rect;
   state.measure = m.ok ? m : null;
@@ -1113,6 +1149,7 @@ function setManualAndRefresh() {
   redrawMeasureOverlay();
   positionMarkerEls();
   updateReadout();
+  maybeWarnLength();
 }
 
 function moveMarkerToEvent(e, which) {

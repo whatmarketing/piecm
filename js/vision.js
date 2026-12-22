@@ -1755,14 +1755,25 @@ export function detectCardQuad(src, srcW, srcH, srcData = null, opts = {}) {
 export function chooseCardCandidate(srcData, candidates, cardRef = CARD_REF) {
   if (!candidates || !candidates.length) return { found: false };
   let fallback = null;
+  const scoreOf = (mm) => (mm.ok ? (mm.confidence === 'alta' ? 2 : 1) + (mm.score || 0) : -1);
   for (const cand of candidates) {
     let m;
     try {
-      const cal = computeCalibration(cand.corners, cardRef, {
-        mode: 'card', S: 2, imgW: srcData.width, imgH: srcData.height,
-      });
-      const rect = rectify(srcData, cal);
-      m = measureFloorFoot(rect, cal);
+      const info = cardOrientationInfo(cand.corners, srcData.width, srcData.height, Math.max(cardRef.widthMm, cardRef.heightMm) / Math.min(cardRef.widthMm, cardRef.heightMm));
+      const tryRot = (rot) => {
+        const cal = computeCalibration(cand.corners, cardRef, {
+          mode: 'card', S: 2, imgW: srcData.width, imgH: srcData.height, rotate: rot,
+        });
+        const rect = rectify(srcData, cal);
+        return measureFloorFoot(rect, cal);
+      };
+      m = tryRot(info.rotated);
+      // Si la orientación geométrica es dudosa o el pie no se mide con ella, se prueba la
+      // otra orientación (un error de orientación multiplica la escala por 1,585).
+      if (!m.ok || !info.confident) {
+        const alt = tryRot(!info.rotated);
+        if (alt.ok && (!m.ok || scoreOf(alt) > scoreOf(m))) m = alt;
+      }
     } catch { continue; }
     if (m.ok && m.lengthCm >= 11 && m.lengthCm <= 38) {
       return { found: true, candidate: cand, measure: m, verified: true };
@@ -1901,6 +1912,56 @@ function dpIndices(pts, eps) {
  *   - 'card' (tarjeta/DNI): ventana ampliada alrededor de la tarjeta; puntos manuales.
  * La referencia ocupa (0..W, 0..H) en mm; la ortofoto cubre `vx0..vx0+vw`, `vy0..vy0+vh`.
  */
+/**
+ * Orientación de un rectángulo plano (tarjeta/DNI o folio) en la foto: devuelve true si el
+ * lado c0–c1 del cuadrilátero ordenado es el lado LARGO en el mundo (rotated=true en
+ * computeCalibration), false si es el corto.
+ *
+ * Comparar simplemente los lados en la imagen falla con perspectiva fuerte: el lado largo
+ * puede acortarse por escorzo y parecer más corto que el corto (p. ej. DNI con el lado
+ * largo apuntando a la cámara a >50°: la escala saldría 1,585× y el pie mediría 42 cm en
+ * vez de 27). Aquí se usa la homografía del cuadrilátero: los puntos de fuga de sus dos
+ * direcciones son ortogonales en la cámara, lo que da la focal f (con el punto principal en
+ * el centro de la imagen) y, con ella, la razón real de longitudes de los dos lados.
+ * Si la focal no se puede resolver (un par de lados paralelo al plano de la imagen), se
+ * usa una focal típica de móvil (0,75 × lado mayor); la razón sigue siendo robusta.
+ */
+export function cardOrientationInfo(corners, imgW, imgH, refAspect = 85.6 / 54) {
+  const c = orderQuad(corners);
+  const Hm = homography([[0, 0], [1, 0], [1, 1], [0, 1]], c);
+  const h1 = [Hm[0], Hm[3], Hm[6]];
+  const h2 = [Hm[1], Hm[4], Hm[7]];
+  const cx = imgW / 2, cy = imgH / 2;
+  const a1 = h1[0] - cx * h1[2], b1 = h1[1] - cy * h1[2];
+  const a2 = h2[0] - cx * h2[2], b2 = h2[1] - cy * h2[2];
+  const maxSide = Math.max(imgW, imgH);
+  let f = 0.75 * maxSide;
+  let solved = false;
+  const denom = h1[2] * h2[2];
+  if (Math.abs(denom) > 1e-9) {
+    const f2 = -(a1 * a2 + b1 * b2) / denom;
+    if (f2 > 0 && isFinite(f2)) {
+      const fs = Math.sqrt(f2);
+      if (fs > 0.25 * maxSide && fs < 3 * maxSide) { f = fs; solved = true; }
+    }
+  }
+  const L1 = Math.hypot(a1 / f, b1 / f, h1[2]);
+  const L2 = Math.hypot(a2 / f, b2 / f, h2[2]);
+  const ratio = L1 / Math.max(1e-9, L2);
+  // Confianza: la razón de longitudes reales debe coincidir con la proporción conocida de
+  // la referencia (85,6/54 = 1,585 en tarjeta/DNI; 297/210 = 1,414 en A4). Si el cuadrilátero
+  // está muy escorzado o las esquinas son ruidosas, la razón se dispara y no es fiable:
+  // entonces la app prueba las dos orientaciones y elige por la medición del pie.
+  const r = ratio >= 1 ? ratio : 1 / ratio;
+  const expected = refAspect >= 1 ? refAspect : 1 / refAspect;
+  const confident = Math.abs(Math.log(r / expected)) < 0.12;
+  return { rotated: L1 > L2, ratio, f, solved, confident };
+}
+
+export function cardOrientation(corners, imgW, imgH) {
+  return cardOrientationInfo(corners, imgW, imgH).rotated;
+}
+
 export function computeCalibration(corners, paper, opts = {}) {
   const c = orderQuad(corners);
   const horiz = dist(c[0], c[1]) + dist(c[3], c[2]);
@@ -1909,8 +1970,13 @@ export function computeCalibration(corners, paper, opts = {}) {
   const H = paper.heightMm;
   const mode = opts.mode === 'beside' || opts.mode === 'card' ? opts.mode : 'on';
   // `rotate`: true fuerza la referencia tumbada (lado largo horizontal en la foto),
-  // false la fuerza vertical, undefined lo deduce (fiable con cámara casi paralela al suelo).
-  const rotated = opts.rotate === undefined ? horiz > vert : !!opts.rotate;
+  // false la fuerza vertical, undefined lo deduce. Con dimensiones de imagen se usa la
+  // orientación geométrica (perspectiva incluida); sin ellas, la comparación de lados.
+  const rotated = opts.rotate === undefined
+    ? (opts.imgW > 0 && opts.imgH > 0
+      ? cardOrientationInfo(c, opts.imgW, opts.imgH, Math.max(W, H) / Math.min(W, H)).rotated
+      : horiz > vert)
+    : !!opts.rotate;
   let view, S;
   let dynamic = false;
   // En foto (se conocen las dimensiones de la imagen) y para pie en el SUELO junto a la
