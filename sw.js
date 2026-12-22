@@ -1,11 +1,12 @@
 // PieCm — service worker: caché de la app para funcionar sin conexión.
-const CACHE = 'piecm-v9';
+const CACHE = 'piecm-v10';
 const ASSETS = [
   './',
   './index.html',
   './css/styles.css',
   './js/app.js',
   './js/vision.js',
+  './js/foot.js',
   './js/geometry.js',
   './js/sizes.js',
   './manifest.webmanifest',
@@ -15,7 +16,19 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    // `cache: 'reload'` salta la caché HTTP del navegador: tras un despliegue, el nuevo
+    // service worker no debe precachear versiones viejas de app.js/vision.js (GitHub Pages
+    // sirve los estáticos con max-age=600).
+    await Promise.all(ASSETS.map(async (url) => {
+      try {
+        const res = await fetch(url, { cache: 'reload' });
+        if (res.ok) await c.put(url, res);
+      } catch { /* sin red: se cacheará al vuelo cuando se pida */ }
+    }));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (e) => {
