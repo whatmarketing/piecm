@@ -33,7 +33,7 @@ const els = {
   resConfidenceText: $('resConfidenceText'), resPreset: $('resPreset'), measureBanner: $('measureBanner'),
   measureWrap: $('measureWrap'), measureCanvas: $('measureCanvas'),
   handleHeel: $('handleHeel'), handleToe: $('handleToe'),
-  btnRotatePaper: $('btnRotatePaper'), btnRestart: $('btnRestart'),
+  btnRotatePaper: $('btnRotatePaper'), btnRestart: $('btnRestart'), btnStraight: $('btnStraight'),
   measureBackLabel: $('measureBackLabel'), rotatePaperLabel: $('rotatePaperLabel'),
   guideTable: $('guideTable'), guideNote: $('guideNote'),
   fileInput: $('fileInput'), toast: $('toast'), guideDialog: $('guideDialog'),
@@ -64,6 +64,8 @@ const state = {
   },
   drag: null,
   dragMarker: null,
+  straightDrag: false,   // true = al arrastrar un punto, la línea solo se alarga/acorta
+  dragLine: null,        // dirección fija de la recta durante el arrastre
 };
 
 let cornerEls = [];
@@ -1060,13 +1062,44 @@ function redrawMeasureOverlay() {
   const ctx = els.measureCanvas.getContext('2d');
   ctx.drawImage(state.baseCanvas, 0, 0);
   const { heel, toe } = state.markers;
-  ctx.lineCap = 'round';
+  const S = state.cal.S;
+  const dx = toe.x - heel.x, dy = toe.y - heel.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  const nx = -uy, ny = ux;
+  const ext = Math.max(12, Math.min(48, len * 0.08));
+  ctx.save();
+  ctx.lineCap = 'butt';
+  // Prolongación recta (discontinua) más allá del talón y de la punta: la línea es una
+  // recta perfecta y se ve por dónde se puede ampliar.
+  ctx.setLineDash([Math.max(4, 0.6 * S), Math.max(4, 0.5 * S)]);
+  ctx.strokeStyle = 'rgba(255,107,61,0.65)';
+  ctx.lineWidth = Math.max(1.4, 0.42 * S);
+  ctx.beginPath();
+  ctx.moveTo(heel.x - ux * ext, heel.y - uy * ext);
+  ctx.lineTo(heel.x, heel.y);
+  ctx.moveTo(toe.x, toe.y);
+  ctx.lineTo(toe.x + ux * ext, toe.y + uy * ext);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // Marcas perpendiculares en talón y punta (como una cota).
+  const tick = Math.max(7, 0.9 * S);
+  ctx.strokeStyle = 'rgba(255,107,61,0.9)';
+  ctx.lineWidth = Math.max(1.6, 0.5 * S);
+  for (const p of [heel, toe]) {
+    ctx.beginPath();
+    ctx.moveTo(p.x - nx * tick, p.y - ny * tick);
+    ctx.lineTo(p.x + nx * tick, p.y + ny * tick);
+    ctx.stroke();
+  }
+  // Línea principal: recta perfecta entre talón y punta.
   ctx.strokeStyle = 'rgba(8,10,8,.5)';
-  ctx.lineWidth = Math.max(4.5, 1.4 * state.cal.S);
+  ctx.lineWidth = Math.max(4.5, 1.4 * S);
   ctx.beginPath(); ctx.moveTo(heel.x, heel.y); ctx.lineTo(toe.x, toe.y); ctx.stroke();
   ctx.strokeStyle = '#ff6b3d';
-  ctx.lineWidth = Math.max(2.2, 0.68 * state.cal.S);
+  ctx.lineWidth = Math.max(2.2, 0.68 * S);
   ctx.beginPath(); ctx.moveTo(heel.x, heel.y); ctx.lineTo(toe.x, toe.y); ctx.stroke();
+  ctx.restore();
 }
 
 function pctRect(v, n) {
@@ -1238,10 +1271,21 @@ function moveMarkerToEvent(e, which) {
   if (!cal) return;
   const r = els.measureCanvas.getBoundingClientRect();
   if (!r.width || !r.height) return;
-  const x = clamp(((e.clientX - r.left) / r.width) * cal.outW - 0.5, 0, cal.outW - 1);
-  const y = clamp(((e.clientY - r.top) / r.height) * cal.outH - 0.5, 0, cal.outH - 1);
-  state.markers[which].x = x;
-  state.markers[which].y = y;
+  const px = ((e.clientX - r.left) / r.width) * cal.outW - 0.5;
+  const py = ((e.clientY - r.top) / r.height) * cal.outH - 0.5;
+  if (state.straightDrag && state.dragLine) {
+    // Modo recta: el punto se mueve solo a lo largo de la recta talón–punta, sin cambiar
+    // su ángulo; la línea sigue siendo una recta perfecta y solo se alarga o acorta.
+    const other = state.markers[which === 'heel' ? 'toe' : 'heel'];
+    const { ux, uy } = state.dragLine;
+    const t = (px - other.x) * ux + (py - other.y) * uy;
+    const tt = Math.max(20 * cal.S, t); // 2 cm mínimo
+    state.markers[which].x = clamp(other.x + ux * tt, 0, cal.outW - 1);
+    state.markers[which].y = clamp(other.y + uy * tt, 0, cal.outH - 1);
+  } else {
+    state.markers[which].x = clamp(px, 0, cal.outW - 1);
+    state.markers[which].y = clamp(py, 0, cal.outH - 1);
+  }
   setManualAndRefresh();
 }
 
@@ -1303,6 +1347,15 @@ function bindMarkerEvents(el, which) {
     el.setPointerCapture?.(e.pointerId);
     el.focus({ preventScroll: true });
     state.dragMarker = which;
+    if (state.straightDrag) {
+      const other = state.markers[which === 'heel' ? 'toe' : 'heel'];
+      const cur = state.markers[which];
+      const dx = cur.x - other.x, dy = cur.y - other.y;
+      const len = Math.hypot(dx, dy) || 1;
+      state.dragLine = { ux: dx / len, uy: dy / len };
+    } else {
+      state.dragLine = null;
+    }
     el.classList.add('is-dragging');
     moveMarkerToEvent(e, which);
     updateMeasureLoupe(which);
@@ -1315,6 +1368,7 @@ function bindMarkerEvents(el, which) {
   const end = () => {
     if (state.dragMarker !== which) return;
     state.dragMarker = null;
+    state.dragLine = null;
     el.classList.remove('is-dragging');
     hideMeasureLoupe();
   };
@@ -1331,8 +1385,20 @@ function bindMarkerEvents(el, which) {
     e.preventDefault();
     if (!state.cal) return;
     const step = state.cal.S * (e.shiftKey ? 5 : 1); // 1 mm (o 5 mm con Mayús)
-    state.markers[which].x = clamp(state.markers[which].x + dx * step, 0, state.cal.outW - 1);
-    state.markers[which].y = clamp(state.markers[which].y + dy * step, 0, state.cal.outH - 1);
+    if (state.straightDrag) {
+      const other = state.markers[which === 'heel' ? 'toe' : 'heel'];
+      const cur = state.markers[which];
+      const lx = cur.x - other.x, ly = cur.y - other.y;
+      const len = Math.hypot(lx, ly) || 1;
+      const ux = lx / len, uy = ly / len;
+      const proj = (dx * ux + dy * uy) * step;
+      const newLen = Math.max(20 * state.cal.S, len + proj);
+      state.markers[which].x = clamp(other.x + ux * newLen, 0, state.cal.outW - 1);
+      state.markers[which].y = clamp(other.y + uy * newLen, 0, state.cal.outH - 1);
+    } else {
+      state.markers[which].x = clamp(state.markers[which].x + dx * step, 0, state.cal.outW - 1);
+      state.markers[which].y = clamp(state.markers[which].y + dy * step, 0, state.cal.outH - 1);
+    }
     setManualAndRefresh();
     updateMeasureLoupe(which);
     clearTimeout(measureLoupeTimer);
@@ -1444,6 +1510,13 @@ function bindEvents() {
   els.btnMeasureBack.addEventListener('click', () => enterAdjust({ autoDetect: false }));
   els.btnRestart.addEventListener('click', () => showScreen('camera'));
   els.btnRotatePaper.addEventListener('click', rotatePaper);
+  els.btnStraight.addEventListener('click', () => {
+    state.straightDrag = !state.straightDrag;
+    els.btnStraight.setAttribute('aria-pressed', String(state.straightDrag));
+    toast(state.straightDrag
+      ? 'Ampliar en recta: arrastra Talón o Punta para alargar o acortar la línea sin cambiar su ángulo'
+      : 'Arrastre libre de los puntos');
+  });
   bindMarkerEvents(els.handleHeel, 'heel');
   bindMarkerEvents(els.handleToe, 'toe');
 

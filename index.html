@@ -27,6 +27,7 @@
       <symbol id="i-flip" viewBox="0 0 24 24"><path d="M4 9a8 8 0 0 1 13.6-3.3L20 8"/><path d="M20 4v4h-4"/><path d="M20 15a8 8 0 0 1-13.6 3.3L4 16"/><path d="M4 20v-4h4"/></symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
       <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15"/><path d="m13 6 6 6-6 6"/></symbol>
+      <symbol id="i-line" viewBox="0 0 24 24"><path d="M4.5 19.5 19.5 4.5"/><circle cx="4.5" cy="19.5" r="1.7"/><circle cx="19.5" cy="4.5" r="1.7"/><path d="M14 4.5h5.5V10"/></symbol>
       <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
       <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></symbol>
       <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.4l-1.9-5.6L4.5 10.9 10.1 9 12 3.5Z"/></symbol>
@@ -360,7 +361,7 @@
         </div>
         <p class="hint-line">
           <svg class="icon icon-sm" aria-hidden="true"><use href="#i-hand"/></svg>
-          <span>La foto se endereza sobre el plano del suelo: el pie y la referencia aparecen a escala real en cualquier posición. Arrastra <strong>Talón</strong> y <strong>Punta</strong> si quieres corregir la detección: al arrastrar se abre una <strong>lupa</strong> para afinar en el borde del pie.</span>
+          <span>La foto se endereza sobre el plano del suelo: el pie y la referencia aparecen a escala real en cualquier posición. Arrastra <strong>Talón</strong> y <strong>Punta</strong> si quieres corregir la detección: al arrastrar se abre una <strong>lupa</strong> para afinar en el borde del pie. Activa <strong>Ampliar en recta</strong> para alargar o acortar la línea sin cambiar su ángulo.</span>
         </p>
 
         <div class="measure-actions">
@@ -371,6 +372,10 @@
           <button class="btn btn-outline" id="btnRestart" type="button">
             <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
             <span>Medir otro pie</span>
+          </button>
+          <button class="btn btn-outline" id="btnStraight" type="button" aria-pressed="false" title="Al arrastrar Talón o Punta, la línea solo se alarga o acorta sin cambiar de ángulo">
+            <svg class="icon" aria-hidden="true"><use href="#i-line"/></svg>
+            <span>Ampliar en recta</span>
           </button>
         </div>
 

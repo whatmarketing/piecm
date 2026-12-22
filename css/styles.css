@@ -579,6 +579,12 @@ h1, h2, h3, p, ol, ul, figure { margin-top: 0; }
 
 .measure-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0 0 20px; }
 .measure-actions .btn { padding: 0 10px; font-size: 14px; }
+.measure-actions #btnStraight { grid-column: 1 / -1; }
+#btnStraight[aria-pressed="true"] {
+  border-color: var(--accent); color: var(--text);
+  background: rgba(255, 107, 61, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 61, 0.45);
+}
 
 .guide-card {
   padding: 16px; margin-bottom: 16px;
