@@ -216,7 +216,7 @@ export function renderRealisticScene(opts = {}) {
     cardStyle = 'dni', floor = 'wood', noise = 9, blur = 1,
     lighting = [0.12, -0.1], glare = null, shadowBand = null,
     foot = { len: 266, angleDeg: 5, gap: 14 }, footSide = 1, footCenter = null,
-    footStyle = 'skin', seed = 3,
+    footStyle = 'skin', seed = 3, leg = null, footShadow = null,
   } = opts;
   const W = paper.widthMm, H = paper.heightMm;
   const corners = projectPaper({ imgW, imgH, paper, height, tilt, yaw, roll, f, lookAt });
@@ -245,6 +245,21 @@ export function renderRealisticScene(opts = {}) {
     else if (s > footLen - 26) cap = Math.sqrt(Math.max(0, 1 - ((s - (footLen - 26)) / 26) ** 2));
     const width = 60 + 38 * Math.exp(-(((s / footLen - 0.74) / 0.105) ** 2));
     return Math.abs(t) <= (width / 2) * cap;
+  };
+  const inLeg = (x, y) => {
+    if (!foot || !leg) return false;
+    const dx = x - fc[0], dy = y - fc[1];
+    const s = dx * sa - dy * ca + footLen / 2;
+    const t = dx * ca + dy * sa;
+    if (s > 8 || s < -leg.extra) return false;
+    const u = Math.min(1, Math.max(0, -s / leg.extra));
+    const w = leg.width0 + (leg.width1 - leg.width0) * u;
+    return Math.abs(t) <= w / 2;
+  };
+  const inShadowShape = (x, y) => {
+    if (!footShadow) return false;
+    const xs = x - footShadow.dx, ys = y - footShadow.dy;
+    return inFoot(xs, ys) || inLeg(xs, ys);
   };
 
   // Textura del suelo en coordenadas de imagen y del mundo (para juntas de baldosa).
@@ -277,9 +292,27 @@ export function renderRealisticScene(opts = {}) {
       const n = (rand() - 0.5) * 2 * noise;
       const [mmx, mmy] = applyH(Hmm, px + 0.5, py + 0.5);
       let [r, g, b] = floorColor(px, py, mmx, mmy);
+      // sombra proyectada del pie/pierna sobre el suelo (antes de tarjeta y pie)
+      if (footShadow) {
+        let k = 1;
+        const dim = footShadow.dim ?? 0.65;
+        if (footShadow.blur) {
+          const bl = footShadow.blur;
+          let acc = 0;
+          for (const [ox, oy] of [[0, 0], [bl, 0], [-bl, 0], [0, bl], [0, -bl]]) {
+            if (inShadowShape(mmx + ox, mmy + oy)) acc++;
+          }
+          k = 1 - (1 - dim) * (acc / 5);
+        } else if (inShadowShape(mmx, mmy)) k = dim;
+        r *= k; g *= k; b *= k;
+      }
       const cc = cardColorAt(mmx, mmy, W, H, cardStyle);
       if (cc) { r = cc[0]; g = cc[1]; b = cc[2]; }
       if (foot && inFoot(mmx + 4, mmy - 4) && !inFoot(mmx, mmy)) { r *= 0.74; g *= 0.74; b *= 0.76; }
+      if (inLeg(mmx, mmy)) {
+        const ls = leg.colorScale ?? 1;
+        r = footRGB[0] * ls; g = footRGB[1] * ls; b = footRGB[2] * ls;
+      }
       if (inFoot(mmx, mmy)) {
         const sh = 0.9 + 0.1 * Math.cos((mmx - fc[0]) / 30);
         r = footRGB[0] * sh; g = footRGB[1] * sh; b = footRGB[2] * sh;

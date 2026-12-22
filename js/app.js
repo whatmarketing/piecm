@@ -54,6 +54,7 @@ const state = {
   rect: null,
   baseCanvas: null,      // ortofoto + regla cacheada
   measure: null,         // resultado de measureFoot
+  measureInfo: null,     // último resultado (incluye motivo si no se detectó el pie)
   markers: null,         // { heel:{x,y}, toe:{x,y} } en px de la ortofoto
   manual: false,
   cam: {
@@ -548,7 +549,7 @@ function acceptSource(canvas, w, h) {
           console.warn('La medición directa falló; se abre el ajuste', err);
         }
       }
-      enterAdjust({ det: { found: true, corners, confidence: cand.confidence } });
+      enterAdjust({ det: { found: true, corners, confidence: cand.confidence, footFailed: true } });
       return;
     }
     // Sin tarjeta fiable: ajuste manual con un cuadrilátero inicial (y aviso).
@@ -646,6 +647,7 @@ function enterAdjust({ autoDetect = false, det = null } = {}) {
 
   state.cal = null;
   state.measure = null;
+  state.measureInfo = null;
 
   if (det || autoDetect) {
     const d = det || detectReference(src);
@@ -654,6 +656,7 @@ function enterAdjust({ autoDetect = false, det = null } = {}) {
     state.rotateExplicit = null;
     let msg = null;
     if (!d.found) msg = noDetectMessage();
+    else if (d.footFailed) msg = '<strong>Tarjeta detectada.</strong> El pie no se ha podido medir solo (sombra, pierna o borde de la foto). Revisa las esquinas y pulsa «Medir» para ajustar talón y punta a mano.';
     else if (state.useCard && d.confidence && d.confidence !== 'alta') msg = '<strong>Tarjeta detectada.</strong> Revisa que las cuatro esquinas caen en sus bordes y pulsa «Medir».';
     showBanner(els.adjustBanner, msg);
   }
@@ -1015,6 +1018,9 @@ function updateReadout({ scroll = false } = {}) {
   if (state.manual || !state.measure) {
     els.resConfidence.classList.add('is-manual');
     els.resConfidenceText.textContent = 'Ajuste manual de los puntos';
+  } else if (state.measure.trimmed) {
+    els.resConfidence.classList.add('is-medium');
+    els.resConfidenceText.textContent = 'Detección automática · pierna ignorada, revisa el talón';
   } else if (state.measure.confidence === 'alta') {
     els.resConfidenceText.textContent = 'Detección automática · confianza alta';
   } else {
@@ -1042,15 +1048,24 @@ function renderMeasure() {
   positionMarkerEls();
   updateReadout({ scroll: true });
 
+  const cut = !state.measure && state.measureInfo && state.measureInfo.reason === 'cut';
   if (cal.mode === 'card') {
-    if (state.measure) {
+    if (state.measure && state.measure.trimmed) {
+      showBanner(els.measureBanner, '<strong>Pie detectado.</strong> Se ha ignorado la pierna/tobillo que salía del talón. Revisa que «Talón» cae en el borde del pie; si no, arrástralo.', 'info');
+    } else if (state.measure) {
       showBanner(els.measureBanner, '<strong>Todo automático.</strong> La tarjeta, el talón y la punta se han detectado solos. Revisa que los puntos caigan en los extremos del pie; si no, arrástralos.', 'info');
+    } else if (cut) {
+      showBanner(els.measureBanner, '<strong>El pie toca el borde de la foto y parece cortado.</strong> Arrastra «Talón» y «Punta» hasta los extremos reales del pie, o repite la foto con el pie completo dentro del encuadre.');
     } else {
       showBanner(els.measureBanner, '<strong>Tarjeta como escala.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie (o de la plantilla de un zapato que ya te vaya bien). La regla y la cuadrícula están en centímetros reales.', 'info');
     }
   } else if (cal.mode === 'beside') {
-    if (state.measure) {
+    if (state.measure && state.measure.trimmed) {
+      showBanner(els.measureBanner, '<strong>Pie detectado junto al folio.</strong> Se ha ignorado la pierna/tobillo que salía del talón. Revisa que «Talón» cae en el borde del pie.', 'info');
+    } else if (state.measure) {
       showBanner(els.measureBanner, '<strong>Pie detectado junto al folio.</strong> Revisa talón y punta; arrástralos si hace falta.', 'info');
+    } else if (cut) {
+      showBanner(els.measureBanner, '<strong>El pie toca el borde de la foto y parece cortado.</strong> Arrastra «Talón» y «Punta» hasta los extremos reales del pie, o repite la foto con el pie completo.');
     } else {
       showBanner(els.measureBanner, '<strong>Pie al lado del folio.</strong> Arrastra «Talón» y «Punta» hasta los extremos del pie: la ortofoto ya está a escala.', 'info');
     }
@@ -1073,6 +1088,7 @@ function applyCalibration(rotate, { keepMarkers = false } = {}) {
   state.cal = cal;
   state.rect = rect;
   state.measure = m.ok ? m : null;
+  state.measureInfo = m;
   state.rotateExplicit = rotate === undefined ? null : rotate;
 
   if (!keepMarkers) {

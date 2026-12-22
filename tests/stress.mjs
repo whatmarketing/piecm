@@ -25,6 +25,12 @@ export const SCENES = [
   { name: 'DNI con pie en calcetín negro sobre baldosa — dinámico', opts: { cardStyle: 'dni', floor: 'tile', tilt: 18, height: 780, footStyle: 'sockK' } },
   { name: 'Tarjeta girada 35° (roll cámara), pie hacia arriba — dinámico', opts: { cardStyle: 'blue', floor: 'gray', tilt: 14, roll: 35, height: 820, footCenter: [27, -80], foot: { len: 266, angleDeg: 90, gap: 26 } } },
   { name: 'DNI con piel oscura sobre baldosa clara — dinámico', opts: { cardStyle: 'dni', floor: 'tile', tilt: 16, height: 780, footStyle: 'dark' } },
+  { name: 'DNI con sombra proyectada fuerte del pie (dim 0.6) — dinámico', opts: { cardStyle: 'dni', floor: 'tile', tilt: 16, height: 780, footShadow: { dx: 42, dy: 14, dim: 0.6, blur: 6 } } },
+  { name: 'DNI con tobillo de 6 cm unido al talón — dinámico', opts: { cardStyle: 'dni', floor: 'wood', tilt: 15, leg: { extra: 60, width0: 72, width1: 82 } } },
+  { name: 'DNI con pierna larga (15 cm) unida al talón — dinámico', opts: { cardStyle: 'dni', floor: 'wood', tilt: 15, leg: { extra: 150, width0: 72, width1: 100 } } },
+  { name: 'DNI con pierna y sombra proyectada — dinámico', opts: { cardStyle: 'dni', floor: 'tile', tilt: 16, height: 780, leg: { extra: 120, width0: 72, width1: 96 }, footShadow: { dx: 40, dy: 12, dim: 0.62, blur: 5 } } },
+  { name: 'DNI pegado al pie (separación 2 mm) — dinámico', opts: { cardStyle: 'dni', floor: 'gray', tilt: 14, foot: { len: 266, angleDeg: 0, gap: 2 } } },
+  { name: 'DNI con calcetín gris sobre suelo gris (mismo color) — dinámico', opts: { cardStyle: 'dni', floor: 'gray', tilt: 14, footStyle: 'sockG' } },
 ];
 
 export function detectCardInImage(img, opts = {}) {
@@ -86,7 +92,7 @@ if (import.meta.main) {
     let status = 'FALLO';
     let detail = 'no detectada';
     const isTrap = sc.opts.paper && sc.opts.paper.widthMm > 100;
-    const hasFoot = !!sc.opts.foot || !!sc.opts.footCenter;
+    const hasFoot = sc.opts.foot !== null;
     if (isTrap) {
       status = r.picked && r.picked.found ? 'FALSO POSITIVO' : 'ok (rechazada)';
       detail = `candidatos ${r.det.candidates.length}`;

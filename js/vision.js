@@ -3,6 +3,9 @@ import {
   homography, applyH, warp, convexHull, polygonArea, orderQuad, isConvexQuad,
   fitLine, intersectLines, dist,
 } from './geometry.js';
+import { measureFloorFoot } from './foot.js';
+
+export { measureFloorFoot };
 
 /** Tipos de papel de referencia. widthMm = lado corto, heightMm = lado largo. */
 export const PAPER_PRESETS = {
@@ -1764,16 +1767,18 @@ export function chooseCardCandidate(srcData, candidates, cardRef = CARD_REF) {
     if (m.ok && m.lengthCm >= 11 && m.lengthCm <= 38) {
       return { found: true, candidate: cand, measure: m, verified: true };
     }
-    if (!m.ok) {
-      // Si hay una forma de pie junto al candidato pero mide un tamaño imposible (p. ej.
-      // un folio A4 tomado por DNI daría ~90 cm), el candidato queda descartado.
-      if (m.techo !== undefined || m.reason === 'size' || m.reason === 'shape') continue;
-      if (!fallback) fallback = { found: true, candidate: cand, measure: m, verified: false };
+    if (m.ok) {
+      // Hay una forma medible pero de tamaño imposible (p. ej. un folio A4 tomado por DNI
+      // daría ~90 cm): el candidato queda descartado.
+      continue;
     }
+    // Sin pie medible (sin pie en la foto, pie cortado o no segmentable): se guarda como
+    // candidato de reserva; se aceptará solo si su proporción encaja con una tarjeta.
+    if (!fallback) fallback = { found: true, candidate: cand, measure: m, verified: false };
   }
-  // Sin pie verificable: se acepta el mejor candidato solo si su proporción encaja bien
-  // con la de una tarjeta casi de frente. Un folio A4 tomado por DNI tiene una proporción
-  // peor (0,15 de desviación) y queda descartado.
+  // Un folio A4 tomado por DNI tiene una proporción peor (≈0,15 de desviación) y queda
+  // descartado; un DNI real sin pie medible tiene una desviación pequeña y se conserva
+  // para que la app abra el ajuste con las esquinas ya colocadas.
   if (fallback) {
     const dev = fallback.candidate.dev ?? (fallback.candidate.geometry && fallback.candidate.geometry.dev) ?? 0;
     if (dev <= 0.12) return fallback;
@@ -2250,295 +2255,6 @@ function measureMask(mask, rw, rh, S, rx0, ry0, touchingEdge) {
     aspect,
     confidence,
   };
-}
-
-/**
- * Máscara de primer plano del SUELO de la ortofoto: se estima el color del suelo por
- * bloques (mediana por histograma + filtro espacial de medianas 5×5, resistente al pie, a
- * la tarjeta y a los píxeles fuera de la foto) y se interpola por píxel; se marca lo que
- * se aleja del suelo en luminancia (ratio compensando sombras) o crominancia. Robusto a
- * viñeteo, luz desigual, vetas de madera y juntas de baldosa.
- */
-function floorBackgroundModel(data, W, H, blocked) {
-  const B = Math.max(24, Math.min(150, Math.round(Math.min(W, H) / 16)));
-  const nx = Math.ceil(W / B), ny = Math.ceil(H / B), nb = nx * ny;
-  const hist = new Uint32Array(nb * 96);
-  const cnt = new Uint32Array(nb);
-  for (let y = 0; y < H; y++) {
-    const gy = (y / B) | 0;
-    let q = y * W;
-    for (let x = 0; x < W; x++, q++) {
-      if (blocked[q]) continue;
-      const gx = (x / B) | 0;
-      const bi = gy * nx + gx;
-      const k = bi * 96;
-      const o = q * 4;
-      const r = data[o], g = data[o + 1], b = data[o + 2];
-      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
-      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128;
-      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
-      hist[k + Math.min(31, (Y / 8) | 0)]++;
-      hist[k + 32 + Math.min(31, (cb / 8) | 0)]++;
-      hist[k + 64 + Math.min(31, (cr / 8) | 0)]++;
-      cnt[bi]++;
-    }
-  }
-  const rY = new Float32Array(nb).fill(NaN), rB = new Float32Array(nb).fill(NaN), rR = new Float32Array(nb).fill(NaN);
-  const gY = [], gB = [], gR = [];
-  for (let i = 0; i < nb; i++) {
-    if (cnt[i] < 12) continue;
-    const k = i * 96;
-    const med = (off) => {
-      let acc = 0;
-      const half = cnt[i] / 2;
-      for (let t = 0; t < 32; t++) { acc += hist[k + off + t]; if (acc >= half) return t * 8 + 4; }
-      return 0;
-    };
-    rY[i] = med(0);
-    rB[i] = med(32) - 128;
-    rR[i] = med(64) - 128;
-    gY.push(rY[i]); gB.push(rB[i]); gR.push(rR[i]);
-  }
-  if (gY.length < 6) return null;
-  const gm = (arr) => { const s = Float32Array.from(arr).sort(); return s[s.length >> 1]; };
-  const mY = gm(gY), mB = gm(gB), mR = gm(gR);
-  for (let i = 0; i < nb; i++) if (isNaN(rY[i])) { rY[i] = mY; rB[i] = mB; rR[i] = mR; }
-  // Mediana espacial 7×7 (bordes replicados): el pie o la tarjeta pueden dominar algún
-  // bloque, pero no la mayoría de las 49 celdas de la ventana.
-  const bY = medianBlockGrid(rY, nx, ny, 3);
-  const bB = medianBlockGrid(rB, nx, ny, 3);
-  const bR = medianBlockGrid(rR, nx, ny, 3);
-  return { bY, bB, bR, nx, ny, B };
-}
-
-/** Desviación de cada píxel válido respecto al fondo local del suelo (ratio + croma). */
-function floorDeviation(data, W, H, blocked, bg) {
-  const n = W * H;
-  const { bY, bB, bR, nx, ny, B } = bg;
-  const dev = new Float32Array(n);
-  const hd = new Uint32Array(256);
-  let valid = 0;
-  for (let y = 0; y < H; y++) {
-    const fy = Math.max(0, Math.min(ny - 1.001, (y + 0.5) / B - 0.5));
-    const y0 = fy | 0, y1 = Math.min(ny - 1, y0 + 1), wy = fy - y0;
-    let q = y * W;
-    for (let x = 0; x < W; x++, q++) {
-      if (blocked[q]) continue;
-      const fx = Math.max(0, Math.min(nx - 1.001, (x + 0.5) / B - 0.5));
-      const x0 = fx | 0, x1 = Math.min(nx - 1, x0 + 1), wx = fx - x0;
-      const i00 = y0 * nx + x0, i10 = y0 * nx + x1, i01 = y1 * nx + x0, i11 = y1 * nx + x1;
-      const w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy;
-      const Yb = bY[i00] * w00 + bY[i10] * w10 + bY[i01] * w01 + bY[i11] * w11;
-      const Bb = bB[i00] * w00 + bB[i10] * w10 + bB[i01] * w01 + bB[i11] * w11;
-      const Rb = bR[i00] * w00 + bR[i10] * w10 + bR[i01] * w01 + bR[i11] * w11;
-      const o = q * 4;
-      const r = data[o], g = data[o + 1], b = data[o + 2];
-      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
-      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
-      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
-      const ratio = Y / Math.max(1, Yb);
-      const sh = ratio < 1 ? Math.max(0.35, ratio) : 1;
-      const dcb = cb - Bb * sh, dcr = cr - Rb * sh;
-      const d = Math.hypot((ratio - 1) * 45, Math.hypot(dcb, dcr));
-      dev[q] = d;
-      hd[Math.min(255, d | 0)]++;
-      valid++;
-    }
-  }
-  return { dev, hd, valid };
-}
-
-/**
- * Mide el mejor componente con forma de pie entre los candidatos de una máscara de
- * primer plano (en la ortofoto completa). Valida tamaño, proporción y área; descarta los
- * que tocan el borde de la foto o la referencia (cortados). Devuelve { best, rejected }.
- */
-function measureFloorComponents(fgMask, blocked, W, H, S, validCount) {
-  const n = W * H;
-  const r = Math.max(2, Math.round(0.45 * S));
-  const closed = closeMask(fgMask, W, H, r);
-  for (let q = 0; q < n; q++) if (blocked[q]) closed[q] = 0;
-  const label = new Int32Array(n);
-  const stack = new Int32Array(n);
-  const minArea = 25 * 100 * S * S; // 25 cm²
-  const maxArea = 0.78 * validCount;
-  const comps = [];
-  let next = 0;
-  for (let s = 0; s < n; s++) {
-    if (!closed[s] || label[s]) continue;
-    next++;
-    let sp = 0;
-    stack[sp++] = s;
-    label[s] = next;
-    let area = 0, minX = W, maxX = 0, minY = H, maxY = 0, touch = false;
-    while (sp) {
-      const q = stack[--sp];
-      area++;
-      const x = q % W, y = (q / W) | 0;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      if (x === 0 || y === 0 || x === W - 1 || y === H - 1) touch = true;
-      else if (blocked[q - 1] || blocked[q + 1] || blocked[q - W] || blocked[q + W]) touch = true;
-      if (x > 0 && closed[q - 1] && !label[q - 1]) { label[q - 1] = next; stack[sp++] = q - 1; }
-      if (x < W - 1 && closed[q + 1] && !label[q + 1]) { label[q + 1] = next; stack[sp++] = q + 1; }
-      if (y > 0 && closed[q - W] && !label[q - W]) { label[q - W] = next; stack[sp++] = q - W; }
-      if (y < H - 1 && closed[q + W] && !label[q + W]) { label[q + W] = next; stack[sp++] = q + W; }
-    }
-    if (area >= minArea * 0.75 && area <= maxArea) comps.push({ id: next, area, minX, maxX, minY, maxY, touch });
-  }
-  comps.sort((a, b) => b.area - a.area);
-  let best = null, rejected = null;
-  const tries = Math.min(comps.length, 8);
-  for (let ci = 0; ci < tries; ci++) {
-    const c = comps[ci];
-    const bx0 = Math.max(0, c.minX - 1), bx1 = Math.min(W - 1, c.maxX + 1);
-    const by0 = Math.max(0, c.minY - 1), by1 = Math.min(H - 1, c.maxY + 1);
-    const cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
-    const m2 = new Uint8Array(cw * ch);
-    for (let y = by0; y <= by1; y++) {
-      const qrow = y * W + bx0, lrow = (y - by0) * cw;
-      for (let x = 0; x < cw; x++) if (label[qrow + x] === c.id) m2[lrow + x] = 1;
-    }
-    // Relleno de huecos de la componente (flood desde el borde del recorte)
-    const outside = new Uint8Array(cw * ch);
-    let sp = 0;
-    const push = (q) => { if (!m2[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; } };
-    for (let x = 0; x < cw; x++) { push(x); push((ch - 1) * cw + x); }
-    for (let y = 0; y < ch; y++) { push(y * cw); push(y * cw + cw - 1); }
-    while (sp) {
-      const q = stack[--sp];
-      const x = q % cw, y = (q / cw) | 0;
-      if (x > 0) push(q - 1);
-      if (x < cw - 1) push(q + 1);
-      if (y > 0) push(q - cw);
-      if (y < ch - 1) push(q + cw);
-    }
-    const mask = new Uint8Array(cw * ch);
-    for (let q = 0; q < cw * ch; q++) if (m2[q] || !outside[q]) mask[q] = 1;
-    const res = measureMask(mask, cw, ch, S, bx0, by0, c.touch);
-    if (!res.ok) continue;
-    if (c.touch) { if (!rejected) rejected = { ok: false, reason: 'edge', lengthCm: res.lengthCm }; continue; }
-    if (res.lengthCm < 15 || res.lengthCm > 36) { if (!rejected) rejected = { ok: false, reason: 'size', lengthCm: res.lengthCm }; continue; }
-    const widthCm = res.areaCm2 / res.lengthCm;
-    if (widthCm < 4.5 || widthCm > 17 || res.aspect < 1.7 || res.aspect > 6.5) { if (!rejected) rejected = { ok: false, reason: 'shape', lengthCm: res.lengthCm }; continue; }
-    if (res.areaCm2 < 35 || res.areaCm2 > 520) { if (!rejected) rejected = { ok: false, reason: 'shape', lengthCm: res.lengthCm }; continue; }
-    const score = 1 - Math.abs(res.aspect - 2.85) * 0.05 + Math.min(0.25, res.areaCm2 / 900);
-    const confidence = (res.aspect >= 2.0 && res.aspect <= 4.2 && res.areaCm2 >= 70 && res.areaCm2 <= 420
-      && res.lengthCm >= 17 && res.lengthCm <= 35) ? 'alta' : 'media';
-    const cand = { ...res, confidence, score, touchingEdge: false, reason: null };
-    if (!best || cand.score > best.score) best = cand;
-  }
-  return { best, rejected };
-}
-
-/**
- * Máscara de primer plano por bordes (segunda pista): siluetas cerradas sobre bordes de
- * luminancia, por si el calcetín o el pie tienen un color parecido al suelo. Devuelve
- * Uint8Array (1 = dentro de una silueta cerrada y fuera de la referencia) o null.
- */
-function edgeForegroundMask(data, W, H, blocked) {
-  const n = W * H;
-  const luma = new Float32Array(n);
-  for (let i = 0, o = 0; i < n; i++, o += 4) luma[i] = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-  const mag = new Float32Array(n);
-  const hist = new Uint32Array(256);
-  for (let y = 1; y < H - 1; y++) {
-    const row = y * W;
-    for (let x = 1; x < W - 1; x++) {
-      const i = row + x;
-      const gx = luma[i + 1] - luma[i - 1] + 0.5 * (luma[i + 1 - W] - luma[i - 1 - W] + luma[i + 1 + W] - luma[i - 1 + W]);
-      const gy = luma[i + W] - luma[i - W] + 0.5 * (luma[i + W + 1] - luma[i - W + 1] + luma[i + W - 1] - luma[i - W - 1]);
-      const m = Math.abs(gx) + Math.abs(gy);
-      mag[i] = m;
-      hist[Math.min(255, m | 0)]++;
-    }
-  }
-  let acc = 0, p90 = 0, p99 = 0;
-  const total = (W - 2) * (H - 2);
-  for (let t = 0; t < 256; t++) {
-    acc += hist[t];
-    if (!p90 && acc >= total * 0.9) p90 = t;
-    if (acc >= total * 0.99) { p99 = t; break; }
-  }
-  const T = Math.max(22, Math.min(90, Math.max(p90 * 2.2, p99 * 0.55)));
-  const edge = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (mag[i] > T) edge[i] = 1;
-  const dil = boxOp(edge, W, H, 1, true);
-  const outside = new Uint8Array(n);
-  const stack = new Int32Array(n);
-  let sp = 0;
-  const push = (q) => { if (!outside[q] && !dil[q]) { outside[q] = 1; stack[sp++] = q; } };
-  for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
-  for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
-  for (let q = 0; q < n; q++) {
-    if (blocked[q] && !outside[q]) { outside[q] = 1; stack[sp++] = q; }
-  }
-  while (sp) {
-    const q = stack[--sp];
-    const x = q % W, y = (q / W) | 0;
-    if (x > 0) push(q - 1);
-    if (x < W - 1) push(q + 1);
-    if (y > 0) push(q - W);
-    if (y < H - 1) push(q + W);
-  }
-  const mask = new Uint8Array(n);
-  let count = 0;
-  for (let q = 0; q < n; q++) if (!outside[q] && !blocked[q]) { mask[q] = 1; count++; }
-  return count ? mask : null;
-}
-
-/**
- * Mide el pie (o la plantilla de un zapato) apoyado en el SUELO en cualquier punto de la
- * foto respecto a la referencia (tarjeta/DNI o folio al lado). Con vista dinámica la
- * ortofoto cubre toda la foto; primero con un modelo robusto del color del suelo en toda
- * la escena y, si no encuentra pie, con siluetas por borde (calcetines de color parecido).
- * Best-effort: si algo no cuadra devuelve { ok: false } y la interfaz usa puntos manuales.
- */
-export function measureFloorFoot(rect, cal) {
-  if (cal.mode !== 'card' && cal.mode !== 'beside') return { ok: false };
-  const S = cal.S;
-  const W = rect.width, H = rect.height;
-  const data = rect.data;
-  const valid = rect.valid || null;
-  const n = W * H;
-  // Píxeles no utilizables: fuera de la foto (vista dinámica) o la propia referencia.
-  const blocked = new Uint8Array(n);
-  const mg = Math.round(2 * S);
-  const cx0 = Math.max(0, Math.floor(cal.x0) - mg), cx1 = Math.min(W - 1, Math.ceil(cal.x1) + mg);
-  const cy0 = Math.max(0, Math.floor(cal.y0) - mg), cy1 = Math.min(H - 1, Math.ceil(cal.y1) + mg);
-  let validCount = 0;
-  for (let y = 0; y < H; y++) {
-    const row = y * W;
-    const inCardY = y >= cy0 && y <= cy1;
-    for (let x = 0; x < W; x++) {
-      const q = row + x;
-      if ((valid && !valid[q]) || (inCardY && x >= cx0 && x <= cx1)) blocked[q] = 1;
-      else validCount++;
-    }
-  }
-  if (validCount < 3000) return { ok: false };
-  // Fondo local del suelo por bloques (mediana + filtro espacial): robusto a luz desigual,
-  // viñeteo, vetas y juntas; el pie y la tarjeta quedan fuera del modelo.
-  const bg = floorBackgroundModel(data, W, H, blocked);
-  if (!bg) return { ok: false };
-  const { dev, hd } = floorDeviation(data, W, H, blocked, bg);
-  const thr = Math.max(9, otsuThreshold(hd, validCount));
-  // Corte algo por encima del 0.8·umbral: las sombras del pie (suelo oscurecido ~25 %,
-  // mismo tono) quedan por debajo y no alargan la máscara.
-  const cut = Math.max(11, thr * 0.84);
-  const fg0 = new Uint8Array(n);
-  for (let q = 0; q < n; q++) if (!blocked[q] && dev[q] > cut) fg0[q] = 1;
-  const r1 = measureFloorComponents(fg0, blocked, W, H, S, validCount);
-  if (r1.best) return r1.best;
-  // Segunda pista: siluetas cerradas por bordes (calcetín o pie del mismo color que el suelo).
-  const edgeMask = edgeForegroundMask(data, W, H, blocked);
-  if (edgeMask) {
-    const r2 = measureFloorComponents(edgeMask, blocked, W, H, S, validCount);
-    if (r2.best) return r2.best;
-  }
-  return r1.rejected || { ok: false };
 }
 
 /** Marcadores por defecto (modo manual), separados 24 cm: al lado de la referencia con
