@@ -61,19 +61,20 @@ export function renderOrtho(scene) {
   const data = new Uint8ClampedArray(W * H * 4);
   const truth = new Uint8Array(W * H);
   const cardW = cardRot ? CARD_H : CARD_W, cardH = cardRot ? CARD_W : CARD_H;
-  const cw = STYLES[foot.style] || STYLES.skin;
-  const ang = (foot.angleDeg * Math.PI) / 180;
+  const cw = foot ? (STYLES[foot.style] || STYLES.skin) : [0, 0, 0];
+  const ang = foot ? (foot.angleDeg * Math.PI) / 180 : 0;
   const ca = Math.cos(ang), sa = Math.sin(ang);
   let a = seed >>> 0;
   const rnd = () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   const inFoot = (x, y) => {
+    if (!foot) return false;
     const dx = x - foot.cx, dy = y - foot.cy;
     const s = dx * sa - dy * ca + foot.len / 2;
     const t = dx * ca + dy * sa;
     return footInside(s, t, foot.len);
   };
   const inLeg = (x, y) => {
-    if (!leg) return false;
+    if (!foot || !leg) return false;
     // pata que sale del talón (s<0) a lo largo del eje -s
     const dx = x - foot.cx, dy = y - foot.cy;
     const s = dx * sa - dy * ca + foot.len / 2;
@@ -139,7 +140,10 @@ export function renderOrtho(scene) {
           const soft = (acc / cnt) * 0.6 + hard * 0.4;
           k = 1 - (1 - shadow.dim) * soft;
         }
-        r *= k; g *= k; b *= k;
+        const tint = shadow.tint || [1, 1, 1];
+        r *= 1 - (1 - k) * tint[0];
+        g *= 1 - (1 - k) * tint[1];
+        b *= 1 - (1 - k) * tint[2];
       }
       // tarjeta
       const inCard = x >= card.x && x <= card.x + cardW && y >= card.y && y <= card.y + cardH;
@@ -208,7 +212,7 @@ export function runLab(name, scene) {
   const m = measureFloorFoot(rect, cal);
   const ms = performance.now() - t0;
   let truthPx = 0; for (let i = 0; i < truth.length; i++) truthPx += truth[i];
-  const truthLen = scene.foot.len;
+  const truthLen = scene.foot ? scene.foot.len : 0;
   if (m && m.ok) {
     console.log(`${m.ok && Math.abs(m.lengthCm * 10 - truthLen) < 12 ? 'ok  ' : 'WRONG'} ${name}: ${m.lengthCm.toFixed(2)} cm (real ${(truthLen / 10).toFixed(1)}) · ${m.confidence} · área ${m.areaCm2.toFixed(0)} · asp ${m.aspect.toFixed(2)} · ${ms.toFixed(0)}ms`);
   } else {

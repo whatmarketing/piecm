@@ -2039,8 +2039,9 @@ export function computeCalibration(corners, paper, opts = {}) {
     const maxPx = opts.maxPx || 2300000;
     sc = Math.min(sc, Math.sqrt(maxPx / (view.vw * view.vh)));
     const longView = Math.max(view.vw, view.vh);
-    if (longView * sc < 1000) sc = Math.min(4, 1000 / longView);
-    S = Math.max(1.0, sc);
+    const minLong = opts.minLong !== undefined ? opts.minLong : 1000;
+    if (minLong > 0 && longView * sc < minLong) sc = Math.min(4, minLong / longView);
+    S = Math.max(opts.minS !== undefined ? opts.minS : 1.0, sc);
   } else if (mode === 'card') {
     view = CARD_VIEW;
     S = 4;

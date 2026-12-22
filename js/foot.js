@@ -16,8 +16,21 @@
 //   segunda pista por siluetas cerradas de bordes (Canny con histéresis + cierre).
 // - Tocar la referencia (DNI/folio) NO invalida el pie; solo tocar el borde de la foto.
 
+import { convexHull } from './geometry.js';
+
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const CM2 = 100; // mm² por cm²
+
+/** Contorno convexo simplificado (≤ maxPts) de una lista de puntos [x,y]. */
+function simplifyContour(points, maxPts = 64) {
+  if (!points.length) return [];
+  const hull = convexHull(points);
+  if (hull.length <= maxPts) return hull;
+  const step = hull.length / maxPts;
+  const out = [];
+  for (let i = 0; i < maxPts; i++) out.push(hull[Math.floor(i * step)]);
+  return out;
+}
 
 function otsuThreshold(hist, total) {
   let sumAll = 0;
@@ -176,7 +189,10 @@ function computeScoreMap(data, W, H, blocked, bg) {
       let lum = 0;
       if (ratio < 0.45) lum = (0.45 - ratio) * 150;
       else if (ratio > 1.1) lum = (ratio - 1.1) * 85;
-      const d = Math.max(chroma, lum);
+      let d = Math.max(chroma, lum);
+      // Sombra: oscurecimiento que conserva la crominancia relativa del suelo (ratio
+      // 0,22–0,97 y croma residual pequeña). No cuenta como objeto aunque sea muy oscura.
+      if (ratio > 0.22 && ratio < 0.97 && chroma < 7) d = 0;
       score[q] = d;
       hist[Math.min(254, Math.round(d))]++;
       count++;
@@ -362,6 +378,7 @@ function measureBinMask(mask, cw, ch, S, ox, oy) {
     aspectAvg: lengthCm / Math.max(0.1, areaCm2 / lengthCm),
     spanPx: span,
     widthPx,
+    contour: simplifyContour(bx.map((x, i) => [ox + x, oy + by[i]])),
     axis: {
       ux, uy, vx, vy, lo: bestLo, hi: bestHi, toeIsHi,
       ratioToe: Math.min(ratioHi, ratioLo), ratioOther: Math.max(ratioHi, ratioLo),
@@ -471,10 +488,21 @@ function analyzeLegTrim(mask, cw, ch, S, ox, oy, m) {
   const high = lengthCm >= 17 && lengthCm <= 35 && widthCm >= 6 && widthCm <= 14
     && aspectBox >= 2.0 && aspectBox <= 4.2 && areaCm2 >= 70 && areaCm2 <= 350
     && fill >= 0.46 && fill <= 0.86;
+  // Contorno del pie recortado (sin la pierna) para la vista previa en directo.
+  const pts = [];
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      if (!mask[y * cw + x]) continue;
+      const t = x * ux + y * uy;
+      const d = toeIsHi ? hi - t : t - lo;
+      if (d >= 0 && d <= LfootPx) pts.push([ox + x, oy + y]);
+    }
+  }
   return {
     ok: true,
     toe: m.toe,
     heel: { x: ox + heelX, y: oy + heelY },
+    contour: simplifyContour(pts),
     lengthCm,
     areaCm2,
     widthCm,
@@ -522,6 +550,7 @@ function evaluateFootCandidate(m, cut, meta) {
     aspect: m.aspectAvg,
     aspectBox: m.aspectBox,
     fill: m.fill,
+    contour: m.contour || [],
     touchingEdge: false,
     confidence: high ? 'alta' : 'media',
     score,

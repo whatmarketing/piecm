@@ -4,7 +4,7 @@ import {
   computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm,
   chooseCardCandidate, cardOrientationInfo,
 } from './vision.js';
-import { orderQuad, isConvexQuad, polygonArea, dist } from './geometry.js';
+import { orderQuad, isConvexQuad, polygonArea, dist, applyH } from './geometry.js';
 import { SIZE_GUIDE, guideRanges, sizeForLength, formatCm, formatRange } from './sizes.js';
 
 const $ = (id) => document.getElementById(id);
@@ -140,7 +140,7 @@ function syncReferenceUI() {
   els.camGuide.classList.toggle('guide--small', state.useCard);
   els.camGuide.style.aspectRatio = `${ref.widthMm} / ${ref.heightMm}`;
   els.camHint.textContent = state.useCard
-    ? 'Encuadra el DNI y el pie juntos: se detectan solos'
+    ? 'Encuadra el DNI y el pie: se marcan en directo'
     : (state.beside ? `Encuadra el folio ${ref.name} y el pie juntos` : `Coloca el folio ${ref.name} vertical dentro de la guía`);
   els.measureBackLabel.textContent = state.useCard ? 'Ajustar tarjeta' : 'Ajustar folio';
   els.rotatePaperLabel.textContent = state.useCard ? 'Girar 90°' : 'Girar folio 90°';
@@ -407,6 +407,8 @@ function stopLiveDetect() {
   const cam = state.cam;
   if (cam.liveTimer) { clearTimeout(cam.liveTimer); cam.liveTimer = null; }
   cam.liveOn = false;
+  cam.liveFoot = null;
+  cam.liveFootAt = 0;
   setLiveDetection(null);
 }
 
@@ -414,6 +416,8 @@ function startLiveDetect() {
   const cam = state.cam;
   if (!state.useCard || cam.liveOn || !cam.stream) return;
   cam.liveOn = true;
+  cam.liveFoot = null;
+  cam.liveFootAt = 0;
   cam.liveTimer = setTimeout(liveDetectTick, 140);
 }
 
@@ -423,6 +427,7 @@ function liveDetectTick() {
   if (!cam.liveOn || state.screen !== 'camera' || !cam.stream) return;
   const t0 = performance.now();
   let norm = null;
+  let foot = null;
   try {
     const v = els.video;
     if (v.videoWidth && v.readyState >= 2 && cam.facing !== 'user') {
@@ -440,22 +445,59 @@ function liveDetectTick() {
       const res = detectCardFromPixels(data, pw, ph, CARD_REF.heightMm / CARD_REF.widthMm, { live: true });
       if (res.found && res.confidence === 'alta') {
         norm = res.corners.map(([x, y]) => [(x + 0.5) / pw, (y + 0.5) / ph]);
+        // Detección del pie en directo (cada ~220 ms para no cargar la vista previa): se
+        // calibra con la tarjeta, se rectifica una ortofoto reducida y se mide el pie con
+        // el mismo segmentador invariante a sombras; el contorno se dibuja sobre el vídeo.
+        const now = performance.now();
+        if (!cam.liveFootAt || now - cam.liveFootAt > 220) {
+          cam.liveFootAt = now;
+          foot = null;
+          try {
+            const cal = computeCalibration(res.corners, CARD_REF, {
+              mode: 'card', imgW: pw, imgH: ph, S: 0.9, minS: 0.7, maxPx: 350000, pad: 300, minLong: 0,
+            });
+            const rect = rectify({ data, width: pw, height: ph }, cal);
+            const m = measureFloorFoot(rect, cal);
+            if (m.ok && m.contour && m.contour.length >= 3) {
+              const toNorm = (p) => {
+                const [ix, iy] = applyH(cal.H, p[0], p[1]);
+                return [(ix + 0.5) / pw, (iy + 0.5) / ph];
+              };
+              foot = {
+                contour: m.contour.map(toNorm),
+                heel: toNorm([m.heel.x, m.heel.y]),
+                toe: toNorm([m.toe.x, m.toe.y]),
+                lengthCm: m.lengthCm,
+                confidence: m.confidence,
+                trimmed: !!m.trimmed,
+              };
+            }
+          } catch { foot = null; }
+        } else {
+          foot = cam.liveFoot || null;
+        }
       }
     }
-  } catch { norm = null; }
-  setLiveDetection(norm);
+  } catch { norm = null; foot = null; }
+  setLiveDetection(norm, foot);
   const elapsed = performance.now() - t0;
   if (cam.liveOn) cam.liveTimer = setTimeout(liveDetectTick, Math.max(70, LIVE_INTERVAL - elapsed));
 }
 
-function setLiveDetection(norm) {
+function setLiveDetection(norm, foot = null) {
   const cam = state.cam;
   const was = !!cam.liveNorm;
   cam.liveNorm = norm;
+  cam.liveFoot = norm ? foot : null;
   const on = !!norm;
   if (was !== on) {
     els.camStatus.hidden = !on;
     els.cameraUi.classList.toggle('is-locked', on);
+  }
+  if (on) {
+    els.camStatusText.textContent = cam.liveFoot
+      ? `Pie detectado · ${formatCm(cam.liveFoot.lengthCm)} cm`
+      : 'Tarjeta detectada';
   }
   drawLiveOverlay();
 }
@@ -497,6 +539,43 @@ function drawLiveOverlay() {
     ctx.fillRect(x - 4.5, y - 4.5, 9, 9);
     ctx.fillStyle = '#ff6b3d';
     ctx.fillRect(x - 3, y - 3, 6, 6);
+  }
+  // Contorno del pie detectado (mint) + línea talón–punta y puntos.
+  const foot = state.cam.liveFoot;
+  if (foot && foot.contour && foot.contour.length >= 3) {
+    const fpts = foot.contour.map(([nx, ny]) => [ox + nx * dw, oy + ny * dh]);
+    ctx.beginPath();
+    fpts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(127, 227, 192, 0.14)';
+    ctx.fill();
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = 'rgba(8, 10, 8, 0.55)';
+    ctx.stroke();
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = '#7fe3c0';
+    ctx.stroke();
+    const heel = [ox + foot.heel[0] * dw, oy + foot.heel[1] * dh];
+    const toe = [ox + foot.toe[0] * dw, oy + foot.toe[1] * dh];
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = 'rgba(8, 10, 8, 0.55)';
+    ctx.beginPath();
+    ctx.moveTo(heel[0], heel[1]);
+    ctx.lineTo(toe[0], toe[1]);
+    ctx.stroke();
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = '#f1efe6';
+    ctx.stroke();
+    for (const [p, col] of [[heel, '#ff6b3d'], [toe, '#f1efe6']]) {
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(8, 10, 8, 0.72)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+    }
   }
   ctx.restore();
 }
