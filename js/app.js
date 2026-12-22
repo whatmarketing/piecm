@@ -2,6 +2,7 @@
 import {
   PAPER_PRESETS, CARD_REF, detectPaperQuad, detectCardQuad, detectCardFromPixels, defaultQuadFor,
   computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm,
+  chooseCardCandidate,
 } from './vision.js';
 import { orderQuad, isConvexQuad, polygonArea, dist } from './geometry.js';
 import { SIZE_GUIDE, guideRanges, sizeForLength, formatCm, formatRange } from './sizes.js';
@@ -397,8 +398,8 @@ async function flipCamera() {
 
 // ─────────────────── Detección en directo (solo modo tarjeta/DNI) ───────────────────
 
-const LIVE_MAX_SIDE = 560;   // lado mayor de la miniatura analizada
-const LIVE_INTERVAL = 160;   // ms entre análisis (si el análisis acaba antes)
+const LIVE_MAX_SIDE = 640;   // lado mayor de la miniatura analizada
+const LIVE_INTERVAL = 170;   // ms entre análisis (si el análisis acaba antes)
 
 function stopLiveDetect() {
   const cam = state.cam;
@@ -434,8 +435,8 @@ function liveDetectTick() {
       if (cam.liveCanvas.height !== ph) cam.liveCanvas.height = ph;
       cam.liveCtx.drawImage(v, 0, 0, pw, ph);
       const { data } = cam.liveCtx.getImageData(0, 0, pw, ph);
-      const res = detectCardFromPixels(data, pw, ph, CARD_REF.heightMm / CARD_REF.widthMm);
-      if (res.found && res.score >= 1.08) {
+      const res = detectCardFromPixels(data, pw, ph, CARD_REF.heightMm / CARD_REF.widthMm, { live: true });
+      if (res.found && res.confidence === 'alta') {
         norm = res.corners.map(([x, y]) => [(x + 0.5) / pw, (y + 0.5) / ph]);
       }
     }
@@ -523,23 +524,33 @@ function acceptSource(canvas, w, h) {
   const data = ctx.getImageData(0, 0, w, h);
   state.source = { canvas, data, w, h };
   if (state.useCard) {
-    const det = detectReference(state.source);
-    if (det.found && det.confidence === 'alta') {
-      // Flujo ágil: tarjeta detectada con seguridad → directo a medir (sin pantalla de ajuste).
+    // Detección de la tarjeta/DNI por líneas de su contorno + elección del candidato
+    // coherente con el pie que hay a su lado (así no se confunde con un folio u otro objeto).
+    const det = detectCardQuad(canvas, w, h, data);
+    const pick = det.found ? chooseCardCandidate(data, det.candidates) : null;
+    if (pick && pick.found) {
+      const cand = pick.candidate;
+      const corners = cand.corners.map((p) => [p[0], p[1]]);
       const fromCam = state.screen === 'camera';
-      state.corners = det.corners.map((p) => [p[0], p[1]]);
+      state.corners = corners;
       state.detectFound = true;
       state.rotateExplicit = null;
-      try {
-        applyCalibration(undefined, { keepMarkers: false });
-        showScreen('measure', { replace: fromCam });
-        toast('Tarjeta detectada');
-        return;
-      } catch (err) {
-        console.warn('La medición directa falló; se abre el ajuste', err);
+      if (cand.confidence === 'alta' && pick.verified) {
+        // Flujo ágil: tarjeta detectada con seguridad y pie medido solo → directo a medir.
+        try {
+          applyCalibration(undefined, { keepMarkers: false });
+          showScreen('measure', { replace: fromCam });
+          toast('Tarjeta detectada');
+          return;
+        } catch (err) {
+          console.warn('La medición directa falló; se abre el ajuste', err);
+        }
       }
+      enterAdjust({ det: { found: true, corners, confidence: cand.confidence } });
+      return;
     }
-    enterAdjust({ det });
+    // Sin tarjeta fiable: ajuste manual con un cuadrilátero inicial (y aviso).
+    enterAdjust({ det: { found: false, corners: defaultQuadFor(CARD_REF, w, h), confidence: 'none' } });
     return;
   }
   enterAdjust({ autoDetect: true });
@@ -615,7 +626,10 @@ function enterAdjust({ autoDetect = false, det = null } = {}) {
     state.corners = d.corners.map((p) => [p[0], p[1]]);
     state.detectFound = d.found;
     state.rotateExplicit = null;
-    showBanner(els.adjustBanner, d.found ? null : noDetectMessage());
+    let msg = null;
+    if (!d.found) msg = noDetectMessage();
+    else if (state.useCard && d.confidence && d.confidence !== 'alta') msg = '<strong>Tarjeta detectada.</strong> Revisa que las cuatro esquinas caen en sus bordes y pulsa «Medir».';
+    showBanner(els.adjustBanner, msg);
   }
 
   // Textos según la referencia activa.

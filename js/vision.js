@@ -267,36 +267,412 @@ export function detectQuadFromPixels(data, w, h, opts = {}) {
 
 // ───────────────────────────── Detección de tarjeta / DNI ─────────────────────────────
 
+/**
+ * Mapa de bordes de color: suaviza [1 2 1]/4 en x e y, aplica Sobel por canal RGB y se queda
+ * con el canal de mayor gradiente (detecta igual tarjetas claras, oscuras o de color).
+ * `dir`: 0 borde vertical, 1 diagonal "\", 2 horizontal, 3 diagonal "/" (para no-máximos).
+ */
+export function cardEdgeMap(data, w, h) {
+  const n = w * h;
+  const mag = new Float32Array(n);
+  const dir = new Uint8Array(n);
+  const ang = new Uint8Array(n); // normal del gradiente en [0, π) cuantizada a 0..255
+  const mk = () => [new Float32Array(w), new Float32Array(w), new Float32Array(w)];
+  const rowU = mk(), rowM = mk(), rowD = mk();
+  const hblur = (y, out) => {
+    const yy = y < 0 ? 0 : y >= h ? h - 1 : y;
+    const base = yy * w * 4;
+    const R = out[0], G = out[1], B = out[2];
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
+      const a = base + xm * 4, b = base + x * 4, c = base + xp * 4;
+      R[x] = (data[a] + 2 * data[b] + data[c]) * 0.25;
+      G[x] = (data[a + 1] + 2 * data[b + 1] + data[c + 1]) * 0.25;
+      B[x] = (data[a + 2] + 2 * data[b + 2] + data[c + 2]) * 0.25;
+    }
+  };
+  hblur(0, rowU); hblur(0, rowM);
+  for (let y = 0; y < h; y++) {
+    hblur(y + 1, rowD);
+    const UR = rowU[0], UG = rowU[1], UB = rowU[2];
+    const MR = rowM[0], MG = rowM[1], MB = rowM[2];
+    const DR = rowD[0], DG = rowD[1], DB = rowD[2];
+    const yi = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const xm = x - 1, xp = x + 1;
+      let gx = UR[xp] + 2 * MR[xp] + DR[xp] - UR[xm] - 2 * MR[xm] - DR[xm];
+      let gy = DR[xm] + 2 * DR[x] + DR[xp] - UR[xm] - 2 * UR[x] - UR[xp];
+      let best = gx * gx + gy * gy, gxb = gx, gyb = gy;
+      gx = UG[xp] + 2 * MG[xp] + DG[xp] - UG[xm] - 2 * MG[xm] - DG[xm];
+      gy = DG[xm] + 2 * DG[x] + DG[xp] - UG[xm] - 2 * UG[x] - UG[xp];
+      if (gx * gx + gy * gy > best) { best = gx * gx + gy * gy; gxb = gx; gyb = gy; }
+      gx = UB[xp] + 2 * MB[xp] + DB[xp] - UB[xm] - 2 * MB[xm] - DB[xm];
+      gy = DB[xm] + 2 * DB[x] + DB[xp] - UB[xm] - 2 * UB[x] - UB[xp];
+      if (gx * gx + gy * gy > best) { best = gx * gx + gy * gy; gxb = gx; gyb = gy; }
+      const i = yi + x;
+      mag[i] = Math.sqrt(best);
+      const ax = gxb < 0 ? -gxb : gxb, ay = gyb < 0 ? -gyb : gyb;
+      dir[i] = ay < ax * 0.4142 ? 0 : ax < ay * 0.4142 ? 2 : (gxb * gyb > 0 ? 1 : 3);
+      // Normal del gradiente (mod π) con atan2 aproximado: error < 0,5° y sin Math.atan2.
+      {
+        const sx = gxb >= 0 ? gxb : -gxb, sy = gxb >= 0 ? gyb : -gyb;
+        const asx = sx < 0 ? -sx : sx, asy = sy < 0 ? -sy : sy;
+        let t, at;
+        if (asx >= asy) {
+          t = asy > 0 ? sy / (sx || 1) : 0;
+          const t2 = t * t;
+          at = t * (0.999866 + t2 * (-0.3302995 + t2 * (0.180141 + t2 * (-0.085133 + t2 * 0.0208351))));
+        } else {
+          t = asx / (asy || 1);
+          const t2 = t * t;
+          at = t * (0.999866 + t2 * (-0.3302995 + t2 * (0.180141 + t2 * (-0.085133 + t2 * 0.0208351))));
+          at = sy > 0 ? 1.5707963 - at : at - 1.5707963;
+        }
+        if (at < 0) at += 3.14159265;
+        if (at >= 3.14159265) at -= 3.14159265;
+        ang[i] = Math.round(at * 81.17) & 255; // at/π * 255 ≈ at * 81,17
+      }
+    }
+    // deslizar las filas suavizadas (arriba ← medio ← abajo)
+    for (let c = 0; c < 3; c++) {
+      const t = rowU[c]; rowU[c] = rowM[c]; rowM[c] = rowD[c]; rowD[c] = t;
+    }
+  }
+  return { mag, dir, ang };
+}
+
+/** Percentil `frac` (0..1) contando desde el valor más bajo del histograma. */
 function gradientPercentile(hist, total, frac) {
   let acc = 0;
   const target = total * frac;
-  for (let t = hist.length - 1; t >= 0; t--) {
+  for (let t = 0; t < hist.length; t++) {
     acc += hist[t];
     if (acc >= target) return t;
   }
-  return 0;
+  return hist.length - 1;
 }
 
-/** Fracción de cada lado del cuadrilátero que tiene un píxel de borde a ≤1 px. */
-function sideSupport(quad, on, w, h) {
+/** Supresión de no-máximos en la dirección del gradiente: deja bordes de 1 px. */
+function thinEdges(mag, dir, w, h, thr) {
+  const on = new Uint8Array(w * h);
+  const idx = [];
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x, m = mag[i];
+      if (m <= thr) continue;
+      const d = dir[i];
+      let a, b;
+      if (d === 0) { a = i - 1; b = i + 1; }
+      else if (d === 2) { a = i - w; b = i + w; }
+      else if (d === 1) { a = i - w - 1; b = i + w + 1; }
+      else { a = i - w + 1; b = i + w - 1; }
+      if (m >= mag[a] && m >= mag[b] && (m > mag[a] || m > mag[b])) { on[i] = 1; idx.push(i); }
+    }
+  }
+  return { on, idx };
+}
+
+/** Ángulo (0..π/2) entre las direcciones de dos rectas. */
+function lineAngleBetween(a, b) {
+  let c = Math.abs(a.dx * b.dx + a.dy * b.dy);
+  if (c > 1) c = 1;
+  return Math.acos(c);
+}
+
+/**
+ * Segmentos rectos con Hough ORIENTADO: cada píxel de borde vota solo por las rectas cuya
+ * normal coincide con la dirección de su gradiente (±2°), no por las 180 direcciones. El
+ * ruido apenas crea votos y cada lado de la tarjeta —aunque el suelo tenga juntas, texturas
+ * o líneas que lo crucen— sale como una recta propia. El pico se refina por PCA.
+ */
+function houghSegments(onIdx, ang, w, h, opts) {
+  const { nt, minVotes, maxLines, minLen } = opts;
+  const halfDeg = opts.halfDeg || 4;
+  const halfWin = Math.max(3, Math.round((halfDeg * nt) / 180));
+  const q3 = Math.max(1, Math.round(halfWin / 2));
+  const cx = w / 2, cy = h / 2;
+  const R = Math.ceil(Math.hypot(w, h) / 2) + 2;
+  const nr = 2 * R + 1;
+  const acc = new Uint16Array(nt * nr);
+  const cosT = new Float32Array(nt), sinT = new Float32Array(nt);
+  for (let t = 0; t < nt; t++) {
+    const a = (t * Math.PI) / nt;
+    cosT[t] = Math.cos(a);
+    sinT[t] = Math.sin(a);
+  }
+  const angs = new Float32Array(onIdx.length);
+  const kStep = Math.PI / 255;
+  for (let k = 0; k < onIdx.length; k++) {
+    const p = onIdx[k];
+    const x = p % w, y = (p / w) | 0;
+    // Normal sin signo en [0, π) calculada sobre el mapa suavizado (cardEdgeMap): el borde
+    // de una tarjeta puede tener dos flancos con gradientes opuestos (bisel, sombra) y
+    // ambos deben sumar al mismo pico. El cruce de 0/π se trata con ρ invertido abajo.
+    const a = ang[p] * kStep;
+    angs[k] = a;
+    const t0 = Math.round((a / Math.PI) * nt) % nt;
+    const xx = x - cx, yy = y - cy;
+    // Ventana angular ±4° (triangular): la normal por píxel varía unos grados a lo largo
+    // de un lado por ruido, desenfoque y discretización; así los votos se concentran.
+    for (let dt = -halfWin; dt <= halfWin; dt++) {
+      const ad = dt < 0 ? -dt : dt;
+      const t = (t0 + dt + nt) % nt;
+      const r = Math.round(xx * cosT[t] + yy * sinT[t]) + R;
+      if (r >= 0 && r < nr) acc[t * nr + r] += ad === 0 ? 3 : ad <= q3 ? 2 : 1;
+    }
+  }
+  // Picos locales. Al cruzar θ=0/π, la misma recta se escribe (nt-1, 2R − r).
+  const N2 = 2 * R;
+  const peaks = [];
+  for (let t = 0; t < nt; t++) {
+    const base = t * nr;
+    const tm = t === 0 ? nt - 1 : t - 1;
+    const tp = t === nt - 1 ? 0 : t + 1;
+    const baseM = tm * nr, baseP = tp * nr;
+    for (let r = 1; r < nr - 1; r++) {
+      const v = acc[base + r];
+      if (v < minVotes) continue;
+      const rM = t === 0 ? N2 - r : r;
+      const rP = t === nt - 1 ? N2 - r : r;
+      if (v < acc[base + r - 1] || v < acc[base + r + 1] || v < acc[baseM + rM] || v < acc[baseP + rP]) continue;
+      peaks.push([v, t, r]);
+    }
+  }
+  peaks.sort((a, b) => b[0] - a[0]);
+  const segs = [];
+  const chosen = [];
+  const cosTol = halfDeg <= 6 ? 0.94 : 0.86; // ±20° (ventana estrecha) o ±30° (ancha)
+  // Las líneas muy largas (juntas de baldosa, tablas, bordes de muebles) son legítimas pero
+  // no pueden acaparar el cupo: como mucho `maxLong` de ellas, para dejar sitio a los lados
+  // cortos de la tarjeta (que en votos pierden frente a una junta de 900 px).
+  const longLen = opts.longLen || 0.3 * Math.max(w, h);
+  const maxLong = opts.maxLong === undefined ? 14 : opts.maxLong;
+  let longCount = 0;
+  for (let pi = 0; pi < peaks.length && segs.length < maxLines && chosen.length < maxLines * 3; pi++) {
+    const [v, t, r] = peaks[pi];
+    // Misma recta que una ya elegida: mismas θ y ρ, o bien al otro lado de 0/π con ρ
+    // invertido (θ+180° con −ρ es la misma recta).
+    let dup = false;
+    for (const c of chosen) {
+      const dt = Math.abs(c[0] - t);
+      if (dt <= 4) {
+        if (Math.abs(c[1] - r) <= 4) { dup = true; break; }
+      } else if (nt - dt <= 4) {
+        if (Math.abs(c[1] + r - N2) <= 4) { dup = true; break; }
+      }
+    }
+    if (dup) continue;
+    chosen.push([t, r]);
+    const th = (t * Math.PI) / nt;
+    const ct = Math.cos(th), st = Math.sin(th);
+    const d0 = r - R + cx * ct + cy * st;
+    const pts = [];
+    for (let k = 0; k < onIdx.length; k++) {
+      const p = onIdx[k];
+      const x = p % w, y = (p / w) | 0;
+      const d = x * ct + y * st - d0;
+      if (d < -1.8 || d > 1.8) continue;
+      const dot = Math.abs(Math.cos(angs[k]) * ct + Math.sin(angs[k]) * st);
+      if (dot < cosTol) continue;
+      pts.push([x, y]);
+    }
+    if (pts.length < 8) continue;
+    const line = fitLine(pts);
+    let mn = Infinity, mx = -Infinity;
+    for (const p of pts) {
+      const s = (p[0] - line.cx) * line.dx + (p[1] - line.cy) * line.dy;
+      if (s < mn) mn = s;
+      if (s > mx) mx = s;
+    }
+    const len = mx - mn;
+    if (!isFinite(len) || len < minLen) continue;
+    if (len > longLen && longCount >= maxLong) continue;
+    let dup2 = false;
+    for (const s of segs) {
+      const dot = Math.abs(s.dx * line.dx + s.dy * line.dy);
+      const dperp = Math.abs((line.cx - s.cx) * s.dy - (line.cy - s.cy) * s.dx);
+      // misma recta (hasta ~1,5° y 1,6 px): un solo segmento; dos líneas paralelas
+      // separadas 2–4 px (p. ej. texto del DNI junto al borde) son distintas.
+      if (dot > 0.9996 && dperp < 1.6) {
+        if (v > s.votes) { s.cx = line.cx; s.cy = line.cy; s.dx = line.dx; s.dy = line.dy; s.votes = v; }
+        dup2 = true;
+        break;
+      }
+    }
+    if (dup2) continue;
+    if (len > longLen) longCount++;
+    segs.push({
+      cx: line.cx, cy: line.cy, dx: line.dx, dy: line.dy,
+      ax: line.cx + line.dx * mn, ay: line.cy + line.dy * mn,
+      bx: line.cx + line.dx * mx, by: line.cy + line.dy * mx,
+      len, votes: v,
+    });
+  }
+  return segs;
+}
+
+/** Color RGB bilineal en coordenadas de píxel (el centro de (i,j) es (i,j)). */
+function sampleRGB(data, w, h, x, y) {
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const fx = x - x0, fy = y - y0;
+  const xa = x0 < 0 ? 0 : x0 > w - 1 ? w - 1 : x0;
+  const xb = x0 + 1 < 0 ? 0 : x0 + 1 > w - 1 ? w - 1 : x0 + 1;
+  const ya = y0 < 0 ? 0 : y0 > h - 1 ? h - 1 : y0;
+  const yb = y0 + 1 < 0 ? 0 : y0 + 1 > h - 1 ? h - 1 : y0 + 1;
+  const i00 = (ya * w + xa) * 4, i10 = (ya * w + xb) * 4, i01 = (yb * w + xa) * 4, i11 = (yb * w + xb) * 4;
+  const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+  return [
+    data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11,
+    data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11,
+    data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11,
+  ];
+}
+
+/** Comprobación geométrica barata de un cuadrilátero candidato (antes de medir bordes). */
+function quickCardQuad(p1, p2, p3, p4, want, minSide, n) {
+  const q = [p1, p2, p3, p4];
+  let sgn = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+    const cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (Math.abs(cr) < 1e-6) return null;
+    const s = cr > 0 ? 1 : -1;
+    if (sgn && s !== sgn) return null;
+    sgn = s;
+  }
+  const d0 = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+  const d1 = Math.hypot(p3[0] - p2[0], p3[1] - p2[1]);
+  const d2 = Math.hypot(p4[0] - p3[0], p4[1] - p3[1]);
+  const d3 = Math.hypot(p1[0] - p4[0], p1[1] - p4[1]);
+  if (Math.min(d0, d1, d2, d3) < minSide) return null;
+  const A = (d0 + d2) / 2, B = (d1 + d3) / 2;
+  const aspect = A > B ? A / B : B / A;
+  if (Math.abs(Math.log(aspect / want)) > 0.36) return null;
+  const area = Math.abs(
+    (p1[0] * p2[1] - p2[0] * p1[1]) + (p2[0] * p3[1] - p3[0] * p2[1])
+    + (p3[0] * p4[1] - p4[0] * p3[1]) + (p4[0] * p1[1] - p1[0] * p4[1]),
+  ) / 2;
+  if (area < 0.00035 * n || area > 0.5 * n) return null;
+  return q;
+}
+
+/**
+ * Combina segmentos en cuadriláteros: dos pares de lados opuestos casi paralelos cuyas
+ * intersecciones (4 esquinas) caen dentro de la imagen. Solo devuelve los que ya cumplen
+ * la geometría básica (convexos, lados, proporción y área), para no medir bordes en vano.
+ */
+/**
+ * Filtro exprés de soporte (24 muestras en los 4 lados): descarta de inmediato los
+ * cuadriláteros combinatorios que no tienen bordes a lo largo de sus lados.
+ */
+function quickSupport(q, onLow, w, h) {
+  let hit = 0, total = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4];
+    for (let j = 0; j < 6; j++) {
+      const t = 0.18 + j * 0.128;
+      const x = Math.round(a[0] + (b[0] - a[0]) * t), y = Math.round(a[1] + (b[1] - a[1]) * t);
+      total++;
+      let ok = false;
+      for (let yy = y - 1; yy <= y + 1 && !ok; yy++) {
+        if (yy < 0 || yy >= h) continue;
+        const row = yy * w;
+        if ((x > 0 && onLow[row + x - 1]) || onLow[row + x] || (x < w - 1 && onLow[row + x + 1])) ok = true;
+      }
+      if (ok) hit++;
+    }
+  }
+  return hit >= total * 0.62;
+}
+
+function assembleCardQuads(segs, w, h, want, minSide, n, onLow) {
+  const out = [];
+  const m0 = segs.length;
+  for (let i = 0; i < m0; i++) {
+    const si = segs[i];
+    for (let j = i + 1; j < m0; j++) {
+      const sj = segs[j];
+      if (lineAngleBetween(si, sj) > 0.44) continue; // opuestos casi paralelos (≤ 25°)
+      const cross = [];
+      for (let k = 0; k < m0; k++) {
+        if (k === i || k === j) continue;
+        if (lineAngleBetween(si, segs[k]) >= 0.9) cross.push(k);
+      }
+      for (let a = 0; a < cross.length; a++) {
+        for (let b = a + 1; b < cross.length; b++) {
+          const sk = segs[cross[a]], sm = segs[cross[b]];
+          if (lineAngleBetween(sk, sm) > 0.5) continue;
+          const p1 = intersectLines(si, sk);
+          if (!p1) continue;
+          const p2 = intersectLines(si, sm);
+          if (!p2) continue;
+          const p3 = intersectLines(sj, sm);
+          if (!p3) continue;
+          const p4 = intersectLines(sj, sk);
+          if (!p4) continue;
+          if (!(p1[0] > -3 && p1[0] < w + 3 && p1[1] > -3 && p1[1] < h + 3)) continue;
+          if (!(p2[0] > -3 && p2[0] < w + 3 && p2[1] > -3 && p2[1] < h + 3)) continue;
+          if (!(p3[0] > -3 && p3[0] < w + 3 && p3[1] > -3 && p3[1] < h + 3)) continue;
+          if (!(p4[0] > -3 && p4[0] < w + 3 && p4[1] > -3 && p4[1] < h + 3)) continue;
+          const q = quickCardQuad(p1, p2, p3, p4, want, minSide, n);
+          if (q && quickSupport(q, onLow, w, h)) out.push(q);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Valida y puntúa un cuadrilátero candidato como DNI/tarjeta:
+ * geometría convexa y proporción (tolerante a la perspectiva), soporte de borde en los
+ * lados (sin esquinas redondeadas), contraste dentro/fuera en los 4 lados, color coherente
+ * del suelo por fuera y polaridad uniforme (tarjeta más clara u oscura que el suelo).
+ */
+function evaluateCardQuad(q, ctx) {
+  const { w, h, n, onLow, data, want, minSide } = ctx;
+  if (!isConvexQuad(q)) return null;
+  const sides = [0, 1, 2, 3].map((i) => dist(q[i], q[(i + 1) % 4]));
+  if (Math.min(...sides) < minSide) return null;
+  const avgA = (sides[0] + sides[2]) / 2, avgB = (sides[1] + sides[3]) / 2;
+  const S = Math.min(avgA, avgB), L = Math.max(avgA, avgB);
+  if (S < minSide) return null;
+  const area = polygonArea(q);
+  if (area < 0.00035 * n || area > 0.5 * n) return null;
+  if (Math.abs(area / (S * L) - 1) > 0.16) return null;
+  const aspect = L / S;
+  const dev = Math.abs(Math.log(aspect / want));
+  if (dev > 0.34) return null;
+  const oppRatio = Math.max(
+    Math.abs(sides[0] - sides[2]) / (sides[0] + sides[2]),
+    Math.abs(sides[1] - sides[3]) / (sides[1] + sides[3]),
+  );
+  if (oppRatio > 0.36) return null;
+  for (let i = 0; i < 4; i++) {
+    const p0 = q[(i + 3) % 4], p1 = q[i], p2 = q[(i + 1) % 4];
+    const v1x = p0[0] - p1[0], v1y = p0[1] - p1[1], v2x = p2[0] - p1[0], v2y = p2[1] - p1[1];
+    const c = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) || 1);
+    if (Math.abs(c) > 0.82) return null;
+  }
+  // Soporte de borde: fracción de cada lado (sin el 9 % de las esquinas redondeadas) con
+  // algún píxel de borde en un vecindario de 3×3.
   const fracs = [];
   for (let i = 0; i < 4; i++) {
-    const a = quad[i], b = quad[(i + 1) % 4];
-    const len = dist(a, b);
-    const steps = Math.max(8, Math.round(len / 1.2));
+    const a = q[i], b = q[(i + 1) % 4];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const steps = Math.max(8, Math.round(Math.hypot(ex, ey) / 1.3));
     let hit = 0;
     for (let s = 0; s <= steps; s++) {
-      const t = 0.04 + (s / steps) * 0.92;
-      const x = Math.round(a[0] + (b[0] - a[0]) * t);
-      const y = Math.round(a[1] + (b[1] - a[1]) * t);
+      const t = 0.09 + (s / steps) * 0.82;
+      const x = Math.round(a[0] + ex * t), y = Math.round(a[1] + ey * t);
       let ok = false;
-      for (let dy = -1; dy <= 1 && !ok; dy++) {
-        const yy = y + dy;
+      for (let yy = y - 1; yy <= y + 1 && !ok; yy++) {
         if (yy < 0 || yy >= h) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx;
+        const row = yy * w;
+        for (let xx = x - 1; xx <= x + 1; xx++) {
           if (xx < 0 || xx >= w) continue;
-          if (on[yy * w + xx]) { ok = true; break; }
+          if (onLow[row + xx]) { ok = true; break; }
         }
       }
       if (ok) hit++;
@@ -304,216 +680,297 @@ function sideSupport(quad, on, w, h) {
     fracs.push(hit / (steps + 1));
   }
   const mean = (fracs[0] + fracs[1] + fracs[2] + fracs[3]) / 4;
-  return { mean, min: Math.min(...fracs), fracs };
+  const supMin = Math.min(...fracs);
+  const okSides = fracs.filter((f) => f >= 0.5).length;
+  if (okSides < 3 || mean < 0.56 || supMin < 0.16) return null;
+
+  // Contraste dentro/fuera en los 4 lados y color del entorno.
+  let ccx = 0, ccy = 0;
+  for (const p of q) { ccx += p[0]; ccy += p[1]; }
+  ccx /= 4; ccy /= 4;
+  // Muestreo pegado al borde (2–4 px en un lado de 45 px): más adentro aparece el texto
+  // o la banda MRZ del DNI, que invertiría la dirección de color esperada del lado.
+  const offs = [0.045, 0.07, 0.095];
+  const inC = [], outC = [], con = [];
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const len = Math.hypot(ex, ey);
+    let nx = -ey / len, ny = ex / len;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if ((ccx - mx) * nx + (ccy - my) * ny < 0) { nx = -nx; ny = -ny; }
+    let ar = 0, ag = 0, ab = 0, br = 0, bg = 0, bb = 0;
+    const ds = [];
+    for (let j = 0; j < 7; j++) {
+      const t = 0.16 + (j / 6) * 0.68;
+      const px = a[0] + ex * t, py = a[1] + ey * t;
+      let sr = 0, sg = 0, sb = 0, tr = 0, tg = 0, tb = 0;
+      for (const f of offs) {
+        const ci = sampleRGB(data, w, h, px + nx * S * f, py + ny * S * f);
+        const co = sampleRGB(data, w, h, px - nx * S * f, py - ny * S * f);
+        sr += ci[0]; sg += ci[1]; sb += ci[2];
+        tr += co[0]; tg += co[1]; tb += co[2];
+      }
+      sr /= 3; sg /= 3; sb /= 3; tr /= 3; tg /= 3; tb /= 3;
+      ar += sr; ag += sg; ab += sb; br += tr; bg += tg; bb += tb;
+      ds.push(Math.hypot(sr - tr, sg - tg, sb - tb));
+    }
+    inC.push([ar / 7, ag / 7, ab / 7]);
+    outC.push([br / 7, bg / 7, bb / 7]);
+    ds.sort((x, y) => x - y);
+    con.push(ds[3]);
+  }
+  con.sort((x, y) => x - y);
+  const contrast = (con[1] + con[2]) / 2;
+  if (contrast < 12) return null;
+  const med3 = (arr, c) => { const v = arr.map((p) => p[c]).sort((x, y) => x - y); return (v[1] + v[2]) / 2; };
+  const M = [med3(outC, 0), med3(outC, 1), med3(outC, 2)];
+  let floorAgree = 0;
+  for (const c of outC) if (Math.hypot(c[0] - M[0], c[1] - M[1], c[2] - M[2]) <= 62) floorAgree++;
+  if (floorAgree < 2) return null;
+  const lum = (c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  let sum = 0, absSum = 0;
+  for (let i = 0; i < 4; i++) {
+    const d = lum(inC[i]) - lum(outC[i]);
+    sum += d;
+    absSum += Math.abs(d);
+  }
+  // Coherencia de polaridad solo como pista suave: una tarjeta puede tener zonas claras y
+  // oscuras junto a bordes distintos (bandas, hologramas, logo blanco), así que no se exige.
+  const pol = absSum > 1 ? Math.abs(sum) / absSum : 0;
+
+  const areaN = Math.min(1, Math.max(0, Math.log(area / (0.0004 * n)) / Math.log(0.03 / 0.0004)));
+  const score = 1.55 * mean + 0.75 * supMin + 0.3 * Math.min(1.4, contrast / 55)
+    + 0.36 * (floorAgree / 4) + 0.12 * pol - 2.0 * dev
+    - 0.9 * Math.max(0, oppRatio - 0.12) + 0.3 * areaN;
+  const confidence = mean >= 0.72 && supMin >= 0.3 && okSides >= 3 && dev <= 0.2
+    && contrast >= 15 && floorAgree >= 3 ? 'alta' : 'media';
+  // Dirección de color esperada fuera→dentro en cada lado (para refinar el borde por
+  // gradiente sin que el texto, la foto o la banda MRZ del DNI lo confundan).
+  const sideDirs = inC.map((c, i) => {
+    const dr = c[0] - outC[i][0], dg = c[1] - outC[i][1], db = c[2] - outC[i][2];
+    const m = Math.hypot(dr, dg, db) || 1;
+    return [dr / m, dg / m, db / m];
+  });
+  return {
+    quad: q, score, support: { mean, min: supMin, fracs }, okSides, dev, aspect, oppRatio,
+    contrast, floorAgree, pol, sideDirs, area, confidence,
+  };
 }
 
-/** Valida un cuadrilátero candidato como tarjeta y lo puntúa. */
-function scoreCardQuad(q, on, w, h, want, hullArea, n) {
-  if (!isConvexQuad(q)) return null;
-  const sides = [0, 1, 2, 3].map((i) => dist(q[i], q[(i + 1) % 4]));
-  if (Math.min(...sides) < 16) return null;
-  const a = (sides[0] + sides[2]) / 2, b = (sides[1] + sides[3]) / 2;
-  const aspect = Math.max(a, b) / Math.min(a, b);
-  const dev = Math.abs(Math.log(aspect / want));
-  // Tolerancia estrecha: un folio A4 (1,414) queda fuera de una tarjeta ID-1 (1,585).
-  if (dev > 0.105) return null;
-  for (let i = 0; i < 4; i++) {
-    const o = sides[(i + 2) % 4];
-    if (Math.abs(sides[i] - o) / (sides[i] + o) > 0.3) return null;
+function mergeCandidate(list, c) {
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i];
+    let close = 0;
+    for (let k = 0; k < 4; k++) if (dist(c.quad[k], o.quad[k]) < 4) close++;
+    if (close >= 3) {
+      if (c.score > o.score) list[i] = c;
+      return;
+    }
   }
-  // Ángulos interiores entre ~55° y ~125°.
-  for (let i = 0; i < 4; i++) {
-    const p0 = q[(i + 3) % 4], p1 = q[i], p2 = q[(i + 1) % 4];
-    const v1x = p0[0] - p1[0], v1y = p0[1] - p1[1], v2x = p2[0] - p1[0], v2y = p2[1] - p1[1];
-    const c = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) || 1);
-    if (Math.abs(c) > 0.6) return null;
-  }
-  const sup = sideSupport(q, on, w, h);
-  if (sup.mean < 0.6 || sup.min < 0.35) return null;
-  const score = sup.mean + 0.5 * sup.min - dev * 1.8 + Math.min(0.2, hullArea / (0.05 * n));
-  return { quad: q, score, support: sup, dev, aspect };
+  list.push(c);
 }
 
 /**
  * Núcleo puro (testeable): busca una tarjeta/DNI (rectángulo de proporción `wantAspect`)
- * por bordes rectos, sea cual sea su color o el del suelo. Combina dos pistas:
- *  1) mapa de bordes (Sobel sobre luminancia y sobre valor máximo de canal) a dos umbrales
- *     → componentes conexas → envolvente convexa → cuadrilátero → soporte de borde por lado;
- *  2) la componente clara (Otsu) como candidato extra para tarjetas blancas de borde suave.
- * Devuelve { found, corners (px de la imagen de trabajo), score, support, dev, thr }.
+ * por su contorno, sea cual sea su color, su contenido interno o el suelo.
+ * Devuelve { found, corners (px de la imagen de trabajo), score, support, dev, confidence,
+ * thr, candidates } con los candidatos ordenados por puntuación.
  */
-export function detectCardFromPixels(data, w, h, wantAspect = CARD_REF.heightMm / CARD_REF.widthMm) {
+export function detectCardFromPixels(data, w, h, wantAspect = CARD_REF.heightMm / CARD_REF.widthMm, opts = {}) {
   const n = w * h;
-  const L = new Float32Array(n), V = new Float32Array(n);
-  for (let i = 0, o = 0; i < n; i++, o += 4) {
-    const r = data[o], g = data[o + 1], b = data[o + 2];
-    L[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    V[i] = r > g ? (r > b ? r : b) : (g > b ? g : b);
-  }
-  const mag = new Float32Array(n);
+  const live = opts.live !== undefined ? opts.live : Math.max(w, h) < 760;
+  const { mag, dir, ang } = cardEdgeMap(data, w, h);
   const hist = new Uint32Array(256);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      const gxl = L[i - w + 1] + 2 * L[i + 1] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - 1] - L[i + w - 1];
-      const gyl = L[i + w - 1] + 2 * L[i + w] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - w] - L[i - w + 1];
-      const gxv = V[i - w + 1] + 2 * V[i + 1] + V[i + w + 1] - V[i - w - 1] - 2 * V[i - 1] - V[i + w - 1];
-      const gyv = V[i + w - 1] + 2 * V[i + w] + V[i + w + 1] - V[i - w - 1] - 2 * V[i - w] - V[i - w + 1];
-      const ml = gxl * gxl + gyl * gyl, mv = gxv * gxv + gyv * gyv;
-      const m = Math.sqrt(ml > mv ? ml : mv);
-      mag[i] = m;
-      hist[m >= 2040 ? 255 : (m / 8) | 0]++;
+  for (let i = 0; i < n; i++) { const m = mag[i]; hist[m >= 2040 ? 255 : (m / 8) | 0]++; }
+  const pct = (f) => gradientPercentile(hist, n, f) * 8 + 4;
+  const p80 = pct(0.8), p999 = pct(0.999);
+  // Ruido del mapa de bordes ≈ Rayleigh: σ ≈ p80 / 1,79. Umbral por encima del ruido, lo
+  // bastante bajo para tarjetas blancas sobre suelos claros y con techo ante escenas de alto
+  // contraste. Si no hay candidato, se reintenta más abajo.
+  const sigma = p80 / 1.79;
+  let T0 = Math.max(16, 2.5 * sigma + 4);
+  T0 = Math.min(T0, Math.max(22, 0.35 * p999), 80);
+  const params = live
+    ? { nt: 90, minVotes: 10, maxLines: 30, minLen: 9, minSide: 8 }
+    : { nt: 180, minVotes: 20, maxLines: 40, minLen: 13, minSide: 12 };
+
+  const candidates = [];
+  let usedT = T0;
+  // Tres pasadas:
+  //  A) orientada, umbral normal (bordes nítidos: la mayoría de fotos);
+  //  B) umbral alto y ventana angular ancha: lados de poco contraste cuyo gradiente por
+  //     píxel dispersa varios grados (tarjeta clara sobre baldosa clara, por ejemplo);
+  //  C) reintento a umbral bajo solo si el mapa de bordes sigue siendo limpio.
+  const Thi = Math.min(110, Math.max(T0 * 2.2, 34));
+  // En directo (cámara) solo la pasada principal y, si no encuentra nada, la de bordes
+  // suaves; en foto se hacen las tres.
+  const passes = live
+    ? [
+        { T: T0, halfDeg: 4, minVotes: params.minVotes, maxLines: params.maxLines },
+      ]
+    : [
+        // Principal: umbral alto (solo bordes fuertes: poco ruido de texturas) y ventana
+        // angular ancha, que absorbe la dispersión de la normal en lados de bajo contraste.
+        { T: Thi, halfDeg: 14, minVotes: params.minVotes + 4, maxLines: 64 },
+        // Bordes suaves (tarjetas de muy bajo contraste): umbral normal y ventana estrecha.
+        { T: T0, halfDeg: 4, minVotes: params.minVotes, maxLines: 40 },
+        // Último recurso con umbral bajo, solo si el mapa de bordes sigue siendo limpio.
+        { T: Math.max(11, T0 * 0.62), halfDeg: 4, minVotes: params.minVotes, maxLines: 40, cleanOnly: true },
+      ];
+  for (const pass of passes) {
+    if (pass.skipIfFound && candidates.length) break;
+    if (pass.cleanOnly && pass.T >= T0 - 2) continue;
+    usedT = pass.T;
+    const Tlow = Math.max(9, pass.T * 0.62);
+    const onLow = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (mag[i] > Tlow) onLow[i] = 1;
+    const { idx } = thinEdges(mag, dir, w, h, pass.T);
+    if (idx.length < 40) continue;
+    if (pass.cleanOnly && idx.length > 0.035 * n) continue;
+    const segs = houghSegments(idx, ang, w, h, {
+      nt: params.nt, minVotes: pass.minVotes, maxLines: pass.maxLines, minLen: params.minLen, halfDeg: pass.halfDeg,
+    });
+    if (segs.length < 4) continue;
+    const ctx = { w, h, n, onLow, data, want: wantAspect, minSide: params.minSide };
+    const quads = assembleCardQuads(segs, w, h, wantAspect, params.minSide, n, onLow);
+    for (const raw of quads) {
+      const c = evaluateCardQuad(orderQuad(raw), ctx);
+      if (c) mergeCandidate(candidates, c);
     }
   }
-  // Umbral adaptativo: p999 de la magnitud de gradiente (≈0,15 % de píxeles por encima).
-  const p999 = gradientPercentile(hist, n, 0.0015) * 8 + 4;
-  const thrs = [];
-  for (const t of [Math.max(22, p999 * 0.35), Math.max(30, p999 * 0.85)]) {
-    const v = Math.min(260, Math.round(t));
-    if (!thrs.includes(v)) thrs.push(v);
-  }
-
-  let best = null;
-  let onLow = null;
-  const diag = Math.hypot(w, h);
-  const stack = new Int32Array(n);
-  const label = new Int32Array(n);
-
-  for (const thr of thrs) {
-    const on = new Uint8Array(n);
-    for (let i = 0; i < n; i++) if (mag[i] > thr) on[i] = 1;
-    if (!onLow) onLow = on;
-    label.fill(-1);
-    let next = 0;
-    for (let s = 0; s < n; s++) {
-      if (!on[s] || label[s] !== -1) continue;
-      let sp = 0;
-      stack[sp++] = s;
-      label[s] = next;
-      const pts = [];
-      let border = 0, minX = w, maxX = 0, minY = h, maxY = 0;
-      while (sp) {
-        const p = stack[--sp];
-        const x = p % w, y = (p / w) | 0;
-        pts.push([x, y]);
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) border++;
-        for (let dy = -1; dy <= 1; dy++) {
-          const yy = y + dy;
-          if (yy < 0 || yy >= h) continue;
-          const row = yy * w;
-          for (let dx = -1; dx <= 1; dx++) {
-            if (!dx && !dy) continue;
-            const xx = x + dx;
-            if (xx < 0 || xx >= w) continue;
-            const q = row + xx;
-            if (on[q] && label[q] === -1) { label[q] = next; stack[sp++] = q; }
-          }
-        }
-      }
-      next++;
-      const area = pts.length;
-      if (area < 26 || area > 0.5 * n || border > 4) continue;
-      if (Math.max(maxX - minX, maxY - minY) < 16) continue;
-      const hull = convexHull(pts);
-      if (hull.length < 4) continue;
-      const hullArea = polygonArea(hull);
-      if (hullArea < 0.0005 * n || hullArea > 0.6 * n) continue;
-      const quad = quadFromHull(hull, hullArea, diag);
-      if (!quad) continue;
-      const cand = scoreCardQuad(orderQuad(quad), on, w, h, wantAspect, hullArea, n);
-      if (cand && (!best || cand.score > best.score)) best = { ...cand, thr };
-    }
-  }
-
-  // Candidato extra: la componente clara de Otsu (tarjeta blanca con bordes suaves o poco contraste).
-  if (onLow) {
+  if (!candidates.some((c) => c.confidence === 'alta')) {
+    // Pista extra: componente clara de Otsu con proporción de tarjeta. Funciona cuando el
+    // contorno por líneas falla pero la tarjeta es más clara que el suelo (p. ej. tarjeta
+    // clara sobre baldosa clara con juntas).
+    const Tlow = Math.max(9, T0 * 0.62);
+    const onLow = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (mag[i] > Tlow) onLow[i] = 1;
     const bright = detectQuadFromPixels(data, w, h, { expectAspect: wantAspect });
     if (bright.found) {
-      const q = orderQuad(bright.corners);
-      const cand = scoreCardQuad(q, onLow, w, h, wantAspect, polygonArea(q), n);
-      if (cand) {
-        const adjusted = { ...cand, score: cand.score + 0.04, thr: bright.thr };
-        if (!best || adjusted.score > best.score) best = adjusted;
-      }
+      const c = evaluateCardQuad(orderQuad(bright.corners), { w, h, n, onLow, data, want: wantAspect, minSide: params.minSide });
+      if (c) { c.score += 0.03; mergeCandidate(candidates, c); }
     }
   }
-
-  if (!best) return { found: false, corners: null, score: 0, support: null, dev: null, thr: thrs[0] };
-  return { found: true, corners: best.quad, score: best.score, support: best.support, dev: best.dev, thr: best.thr };
+  candidates.sort((a, b) => b.score - a.score);
+  if (!candidates.length) {
+    return { found: false, corners: null, score: 0, support: null, dev: null, confidence: 'none', thr: T0, candidates: [] };
+  }
+  const best = candidates[0];
+  return {
+    found: true, corners: best.quad, score: best.score, support: best.support, dev: best.dev,
+    confidence: best.confidence, thr: usedT, candidates: candidates.slice(0, 6),
+  };
 }
 
 /**
- * Refina por gradiente las 4 esquinas de una tarjeta a resolución completa: para cada lado
- * muestrea perfiles normales, busca el pico de |gradiente| con interpolación parabólica,
- * ajusta una recta robusta y corta líneas consecutivas. Funciona con cualquier color.
+ * Refina las 4 esquinas por gradiente a resolución completa: en cada lado muestrea perfiles
+ * RGB normales y busca la posición de un ESCALÓN sostenido (media interior − media exterior
+ * en ±1–2,5 px proyectada sobre la dirección de color esperada fuera→dentro), no de una
+ * línea fina. De todos los escalones del mismo sentido que el borde, elige el MÁS EXTERIOR:
+ * el borde de la tarjeta es lo primero que hay al entrar desde fuera, y el texto, la foto
+ * o la banda MRZ quedan por dentro (y a menudo con el color invertido, con lo que se
+ * descartan solos). Ajusta rectas robustas y corta las rectas consecutivas.
+ * `opts.dirs`: 4 vectores RGB unitarios (dirección esperada fuera→dentro por lado).
  */
-export function refineQuadGradient(srcData, corners, band) {
+export function refineQuadGradient(srcData, corners, band, opts = {}) {
+  const dirs = opts.dirs || null;
   const w = srcData.width, h = srcData.height, data = srcData.data;
-  const valAt = (x, y) => {
-    if (x < 0 || y < 0 || x > w - 1 || y > h - 1) return NaN;
+  const tmp = [0, 0, 0];
+  const rgbAt = (x, y) => {
+    if (x < 0 || y < 0 || x > w - 1 || y > h - 1) return false;
     const x0 = x | 0, y0 = y | 0;
     const x1 = x0 < w - 1 ? x0 + 1 : x0, y1 = y0 < h - 1 ? y0 + 1 : y0;
     const fx = x - x0, fy = y - y0;
-    const v = (i) => {
-      const r = data[i], g = data[i + 1], b = data[i + 2];
-      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-      return 0.5 * (0.299 * r + 0.587 * g + 0.114 * b) + 0.5 * mx;
-    };
+    const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
     const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4, i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
-    return (v(i00) * (1 - fx) + v(i10) * fx) * (1 - fy) + (v(i01) * (1 - fx) + v(i11) * fx) * fy;
+    tmp[0] = data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11;
+    tmp[1] = data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11;
+    tmp[2] = data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11;
+    return true;
   };
   const cx = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) / 4;
   const cy = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4;
   const step = 0.5;
-  const ns = Math.round((2 * band) / step) + 1;
-  const prof = new Float32Array(ns);
+  const half = Math.max(5, Math.round(band / step));
+  const ns = 2 * half + 1;
+  const prof = new Float32Array(ns * 3);
+  const str = new Float32Array(ns);
+  // Ventanas interior/exterior: ±1–2,5 px con banda normal; más finas en la pasada final.
+  const D2 = Math.min(5, Math.max(2, half - 2));
+  const D1 = Math.max(1, D2 - 3);
+  const win = D2 - D1 + 1;
   const lines = [];
   for (let i = 0; i < 4; i++) {
     const a = corners[i], b = corners[(i + 1) % 4];
     const ex = b[0] - a[0], ey = b[1] - a[1];
     const len = Math.hypot(ex, ey);
-    if (len < 10) return null;
+    if (len < 12) return null;
     let nx = -ey / len, ny = ex / len;
     const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
-    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; } // normal hacia dentro
-    const count = Math.max(24, Math.min(300, Math.round((len * 0.84) / 2.5)));
+    if ((cx - mx) * nx + (cy - my) * ny < 0) { nx = -nx; ny = -ny; }
+    const dir = dirs && dirs[i] ? dirs[i] : null;
+    const count = Math.max(18, Math.min(220, Math.round((len * 0.76) / 2)));
     const pts = [];
     for (let j = 0; j < count; j++) {
-      const t = 0.08 + (j / (count - 1)) * 0.84;
+      const t = 0.12 + (j / (count - 1)) * 0.76;
       const px = a[0] + ex * t, py = a[1] + ey * t;
       let ok = true;
       for (let k = 0; k < ns; k++) {
-        const v = valAt(px + nx * (-band + k * step), py + ny * (-band + k * step));
-        if (!isFinite(v)) { ok = false; break; }
-        prof[k] = v;
+        if (!rgbAt(px + nx * (k - half) * step, py + ny * (k - half) * step)) { ok = false; break; }
+        prof[k * 3] = tmp[0]; prof[k * 3 + 1] = tmp[1]; prof[k * 3 + 2] = tmp[2];
       }
       if (!ok) continue;
-      let bestK = -1, bestG = 0;
-      for (let k = 1; k < ns - 1; k++) {
-        const g = Math.abs(prof[k + 1] - prof[k - 1]);
-        if (g > bestG) { bestG = g; bestK = k; }
+      let maxS = 0;
+      for (let k = D2; k < ns - D2; k++) {
+        let dr = 0, dg = 0, db = 0;
+        for (let d = D1; d <= D2; d++) {
+          const ki = (k + d) * 3, ko = (k - d) * 3;
+          dr += prof[ki] - prof[ko];
+          dg += prof[ki + 1] - prof[ko + 1];
+          db += prof[ki + 2] - prof[ko + 2];
+        }
+        dr /= win; dg /= win; db /= win;
+        const v = dir ? dr * dir[0] + dg * dir[1] + db * dir[2] : Math.sqrt(dr * dr + dg * dg + db * db);
+        str[k] = v;
+        if (v > maxS) maxS = v;
       }
-      if (bestK < 1) continue;
-      const gAt = (k) => (k > 0 && k < ns - 1 ? Math.abs(prof[k + 1] - prof[k - 1]) : 0);
-      const g0 = gAt(bestK - 1), g1 = gAt(bestK), g2 = gAt(bestK + 1);
-      const den = g0 - 2 * g1 + g2;
-      const off = Math.abs(den) > 1e-6 ? (0.5 * (g0 - g2)) / den : 0;
-      const s = -band + (bestK + Math.max(-0.5, Math.min(0.5, off))) * step;
-      pts.push([px + nx * s, py + ny * s, g1]);
+      if (maxS < 7) continue;
+      // Primer cruce exterior de un escalón fuerte del mismo sentido que el borde esperado.
+      const thrS = maxS * 0.38;
+      let k0 = -1;
+      for (let k = D2 + 1; k < ns - D2 - 1; k++) if (str[k] >= thrS) { k0 = k; break; }
+      if (k0 < 0) continue;
+      // Máximo local más cercano a ese cruce (centro del escalón, no su flanco).
+      let pK = k0;
+      for (let k = k0; k <= Math.min(ns - D2 - 1, k0 + 6); k++) {
+        if (str[k] > str[pK]) pK = k;
+        else if (k > k0 + 1 && str[k] < str[pK] * 0.9) break;
+      }
+      const r0 = str[pK - 1], r1 = str[pK], r2 = str[pK + 1];
+      const den = r0 - 2 * r1 + r2;
+      const off = Math.abs(den) > 1e-6 ? Math.max(-0.5, Math.min(0.5, 0.5 * (r0 - r2) / den)) : 0;
+      const s = (pK - half + off) * step;
+      pts.push([px + nx * s, py + ny * s, Math.max(4, r1)]);
     }
-    if (pts.length < 8) { lines.push(fitLine([a, b])); continue; }
-    const sorted = pts.map((p) => p[2]).sort((x, y) => x - y);
-    const thr = Math.max(6, sorted[Math.floor(sorted.length * 0.55)] * 0.5);
+    if (pts.length < 10) return null;
+    const strengths = pts.map((p) => p[2]).sort((x, y) => x - y);
+    const thr = Math.max(5, strengths[Math.floor(strengths.length * 0.45)]);
     const good = pts.filter((p) => p[2] >= thr);
-    if (good.length < 8) { lines.push(fitLine([a, b])); continue; }
-    let line = fitLine(good);
-    for (let it = 0; it < 2; it++) {
-      const inl = good.filter((p) => Math.abs((p[0] - line.cx) * line.dy - (p[1] - line.cy) * line.dx) < 1.1);
+    if (good.length < 8) return null;
+    const strong = good.slice().sort((x, y) => y[2] - x[2]).slice(0, Math.max(8, Math.ceil(good.length * 0.6)));
+    let line = fitLine(strong);
+    for (let it = 0; it < 3; it++) {
+      const tol = it === 0 ? 1.5 : 1.0;
+      const inl = good.filter((p) => Math.abs((p[0] - line.cx) * line.dy - (p[1] - line.cy) * line.dx) < tol);
       if (inl.length < 8) break;
+      let mn = Infinity, mxT = -Infinity;
+      for (const p of inl) {
+        const s = p[0] * (ex / len) + p[1] * (ey / len);
+        if (s < mn) mn = s;
+        if (s > mxT) mxT = s;
+      }
+      if (mxT - mn < 0.35 * len) break;
       line = fitLine(inl);
     }
     lines.push(line);
@@ -527,16 +984,17 @@ export function refineQuadGradient(srcData, corners, band) {
   const ordered = orderQuad(out);
   if (!isConvexQuad(ordered)) return null;
   const maxMove = Math.max(...ordered.map((p, i) => dist(p, corners[i])));
-  if (maxMove > band * 2.2) return null;
+  if (maxMove > band * 2.4) return null;
   return ordered;
 }
 
 /**
- * Detecta una tarjeta/DNI en la imagen (esquinas en px de la imagen original) y las refina
- * a resolución completa por gradiente. `confidence` = 'alta' si el refinado es fiable.
+ * Detecta una tarjeta/DNI en la imagen: trabajo a 1100 px de lado mayor, candidatos
+ * ordenados y refinado de esquinas por gradiente a resolución completa. Devuelve las
+ * esquinas en px de la imagen original y la lista de candidatos.
  */
 export function detectCardQuad(src, srcW, srcH, srcData = null, opts = {}) {
-  const maxSide = opts.maxSide || 720;
+  const maxSide = opts.maxSide || 1100;
   const k = Math.min(1, maxSide / Math.max(srcW, srcH));
   const w = Math.max(56, Math.round(srcW * k));
   const h = Math.max(56, Math.round(srcH * k));
@@ -547,29 +1005,81 @@ export function detectCardQuad(src, srcW, srcH, srcData = null, opts = {}) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(src, 0, 0, w, h);
   const { data } = ctx.getImageData(0, 0, w, h);
-  const res = detectCardFromPixels(data, w, h, CARD_REF.heightMm / CARD_REF.widthMm);
-  if (!res.found) return { found: false, corners: defaultQuad(srcW, srcH), confidence: 'none', support: 0 };
+  const res = detectCardFromPixels(data, w, h, CARD_REF.heightMm / CARD_REF.widthMm, opts);
+  if (!res.found) return { found: false, corners: defaultQuad(srcW, srcH), confidence: 'none', support: 0, candidates: [] };
   const sxk = srcW / w, syk = srcH / h;
   const toSrc = (p) => [
     Math.min(srcW - 1, Math.max(0, (p[0] + 0.5) * sxk - 0.5)),
     Math.min(srcH - 1, Math.max(0, (p[1] + 0.5) * syk - 0.5)),
   ];
-  let corners = res.corners.map(toSrc);
-  let refined = false;
-  if (srcData && !opts.noRefine) {
-    const scale = Math.max(sxk, syk);
-    const band = Math.max(8, Math.ceil(4 * scale) + 4);
-    let r = refineQuadGradient(srcData, corners, band);
-    if (r) {
-      const r2 = refineQuadGradient(srcData, r, 3);
-      if (r2) r = r2;
-      const a0 = polygonArea(corners), a1 = polygonArea(r);
-      const inside = r.every((p) => p[0] >= 0 && p[1] >= 0 && p[0] <= srcW - 1 && p[1] <= srcH - 1);
-      if (inside && isConvexQuad(r) && a1 > a0 * 0.85 && a1 < a0 * 1.18) { corners = r; refined = true; }
+  const scale = Math.max(sxk, syk);
+  const cands = [];
+  for (const cand of res.candidates.slice(0, 4)) {
+    let corners = cand.quad.map(toSrc);
+    let refined = false;
+    if (srcData && !opts.noRefine) {
+      const band = Math.max(5, Math.min(11, Math.round(3.0 * scale + 2)));
+      const rOpts = cand.geometry && cand.geometry.sideDirs ? { dirs: cand.geometry.sideDirs } : {};
+      let r = refineQuadGradient(srcData, corners, band, rOpts);
+      if (r) {
+        const r2 = refineQuadGradient(srcData, r, 2.5, rOpts);
+        if (r2) r = r2;
+        const r3 = refineQuadGradient(srcData, r, 1.5, rOpts);
+        if (r3) r = r3;
+        const a0 = polygonArea(corners), a1 = polygonArea(r);
+        const inside = r.every((p) => p[0] >= 0 && p[1] >= 0 && p[0] <= srcW - 1 && p[1] <= srcH - 1);
+        if (inside && isConvexQuad(r) && a1 > a0 * 0.82 && a1 < a0 * 1.2) { corners = r; refined = true; }
+      }
+    }
+    const confidence = refined && cand.confidence === 'alta' ? 'alta' : 'media';
+    cands.push({
+      corners, confidence, score: cand.score + (refined ? 0.05 : 0),
+      support: cand.support, dev: cand.dev, geometry: cand,
+    });
+  }
+  cands.sort((a, b) => b.score - a.score);
+  const top = cands[0];
+  return {
+    found: true, corners: top.corners, confidence: top.confidence,
+    support: top.support ? top.support.mean : 0, score: top.score, candidates: cands,
+  };
+}
+
+/**
+ * Elige entre los candidatos de tarjeta el que es coherente con un pie junto a ella:
+ * se calibra como si fuera un DNI (85,6 × 54 mm) y se mide el pie/plantilla del suelo.
+ * Un pie real mide 10–36 cm; un folio A4 tomado por DNI daría ~90 cm y se descarta; un
+ * recuadro interior del DNI (foto) daría ~7 cm y también. Si no hay pie en el encuadre,
+ * se devuelve el mejor candidato sin verificar. `srcData`: ImageData a tamaño completo.
+ */
+export function chooseCardCandidate(srcData, candidates, cardRef = CARD_REF) {
+  if (!candidates || !candidates.length) return { found: false };
+  let fallback = null;
+  for (const cand of candidates) {
+    let m;
+    try {
+      const cal = computeCalibration(cand.corners, cardRef, { mode: 'card', S: 2 });
+      const rect = rectify(srcData, cal);
+      m = measureFloorFoot(rect, cal);
+    } catch { continue; }
+    if (m.ok && m.lengthCm >= 11 && m.lengthCm <= 38) {
+      return { found: true, candidate: cand, measure: m, verified: true };
+    }
+    if (!m.ok) {
+      // Si hay una forma de pie junto al candidato pero mide un tamaño imposible (p. ej.
+      // un folio A4 tomado por DNI daría ~90 cm), el candidato queda descartado.
+      if (m.techo !== undefined || m.reason === 'size' || m.reason === 'shape') continue;
+      if (!fallback) fallback = { found: true, candidate: cand, measure: m, verified: false };
     }
   }
-  const confidence = refined && res.support && res.support.mean >= 0.82 && res.support.min >= 0.6 && res.dev <= 0.08 ? 'alta' : 'media';
-  return { found: true, corners, confidence, support: res.support ? res.support.mean : 0 };
+  // Sin pie verificable: se acepta el mejor candidato solo si su proporción encaja bien
+  // con la de una tarjeta casi de frente. Un folio A4 tomado por DNI tiene una proporción
+  // peor (0,15 de desviación) y queda descartado.
+  if (fallback) {
+    const dev = fallback.candidate.dev ?? (fallback.candidate.geometry && fallback.candidate.geometry.dev) ?? 0;
+    if (dev <= 0.12) return fallback;
+  }
+  return { found: false };
 }
 
 function quadFromHull(hull, hullArea, diag) {
@@ -1143,10 +1653,10 @@ function segmentFloorRegion(rect, rx0, ry0, rw, rh, S) {
   const res = measureMask(mask, rw, rh, S, rx0, ry0, bestTouch);
   if (!res.ok || res.touchingEdge) return null;
   // Un pie (o plantilla) mide entre 15 y 36 cm, con 4,5–17 cm de ancho medio.
-  if (res.lengthCm < 15 || res.lengthCm > 36) return null;
+  if (res.lengthCm < 15 || res.lengthCm > 36) return { ok: false, reason: 'size', lengthCm: res.lengthCm };
   const widthCm = res.areaCm2 / res.lengthCm;
-  if (widthCm < 4.5 || widthCm > 17 || res.aspect < 1.7 || res.aspect > 6.5) return null;
-  if (res.areaCm2 < 35 || res.areaCm2 > 520) return null;
+  if (widthCm < 4.5 || widthCm > 17 || res.aspect < 1.7 || res.aspect > 6.5) return { ok: false, reason: 'shape', lengthCm: res.lengthCm };
+  if (res.areaCm2 < 35 || res.areaCm2 > 520) return { ok: false, reason: 'shape', lengthCm: res.lengthCm };
   const score = 1 - Math.abs(res.aspect - 2.8) * 0.05 + Math.min(0.2, bestArea / (rw * rh));
   return { ...res, confidence: 'media', score };
 }
@@ -1167,14 +1677,17 @@ export function measureFloorFoot(rect, cal) {
     [2 * S, (-gap - vx0) * S],              // izquierda de la referencia
   ];
   let best = null;
+  let rejected = null;
   for (const [a, b] of spans) {
     const rx0 = Math.max(0, Math.round(a));
     const rx1 = Math.min(outW, Math.round(b));
     if (rx1 - rx0 < 40 * S) continue;
     const r = segmentFloorRegion(rect, rx0, ry0, rx1 - rx0, rh, S);
-    if (r && (!best || r.score > best.score)) best = r;
+    if (!r) continue;
+    if (r.ok === false) { if (!rejected) rejected = r; continue; }
+    if (!best || r.score > best.score) best = r;
   }
-  if (!best) return { ok: false };
+  if (!best) return rejected || { ok: false };
   return best;
 }
 
