@@ -396,9 +396,6 @@ function measureBinMask(mask, cw, ch, S, ox, oy) {
 function analyzeLegTrim(mask, cw, ch, S, ox, oy, m) {
   const ax = m.axis;
   if (!ax) return null;
-  // La punta debe estar más afilada que el otro extremo; si ambos son romos, el pie está
-  // cortado por el borde de la foto y no se puede medir.
-  if (!(ax.ratioToe < 0.68 && ax.ratioOther > ax.ratioToe * 1.12)) return null;
   const { ux, uy, vx, vy, lo, hi, toeIsHi } = ax;
   const span = hi - lo;
   const binPx = Math.max(2, Math.round(2 * S)); // 2 mm por bin
@@ -428,27 +425,81 @@ function analyzeLegTrim(mask, cw, ch, S, ox, oy, m) {
     for (let k = Math.max(0, b - 2); k <= Math.min(nb - 1, b + 2); k++) { s += rawW[k]; c++; }
     ws[b] = s / c;
   }
+  // Perfil de área (ancho medio robusto, área del bin / binPx) suavizado ~18 mm: mucho más
+  // estable que el ancho mínimo-máximo frente a muescas del calcetín y sombras.
+  const wa = new Float32Array(nb);
+  for (let b = 0; b < nb; b++) wa[b] = areaBin[b] / binPx;
+  const was = new Float32Array(nb);
+  for (let b = 0; b < nb; b++) {
+    let s2 = 0, c2 = 0;
+    for (let k = Math.max(0, b - 4); k <= Math.min(nb - 1, b + 4); k++) { s2 += wa[k]; c2++; }
+    was[b] = s2 / c2;
+  }
+  // La punta debe estar afilada; el otro extremo puede ser romo (talón) o también algo
+  // afilado si es la pierna/el pantalón saliendo por el borde de la foto (el recorte por
+  // cintura decide después si hay pierna).
+  if (!(ax.ratioToe < 0.68 && ax.ratioOther > ax.ratioToe * 0.9)) return null;
   // Máximo del antepié (entre el 10 % y el 55 % desde la punta)
   const b0 = Math.floor(nb * 0.1), b1 = Math.min(nb - 1, Math.floor(nb * 0.55));
   let bPeak = b0, wPeak = 0;
   for (let b = b0; b <= b1; b++) if (ws[b] > wPeak) { wPeak = ws[b]; bPeak = b; }
   if (wPeak <= 0) return null;
-  // Buscar cintura tras el antepié: mínimo local con subida posterior (pierna) o meseta
-  // ancha hasta el final.
-  let bestB = -1, bestDepth = 0;
-  const startB = Math.max(bPeak + Math.floor(nb * 0.12), Math.floor(nb * 0.55));
-  for (let b = startB; b <= nb - 3; b++) {
-    if (ws[b] > wPeak * 0.86) continue;
-    const isMin = ws[b] <= ws[b - 1] + 0.5 && ws[b] <= ws[b + 1] + 0.5;
-    if (!isMin) continue;
-    let wFar = 0;
-    for (let k = b + 1; k < nb; k++) if (ws[k] > wFar) wFar = ws[k];
-    const farLen = (nb - 1 - b) * binPx;
-    if (farLen < 12 * S) continue; // la pierna debe sobresalir al menos 12 mm
-    if (wFar < wPeak * 0.55) continue; // tras la cintura debe haber pierna ancha
-    if (ws[b] > 0.86 * Math.min(wPeak, wFar)) continue;
-    const depth = Math.min(wPeak, wFar) - ws[b];
-    if (depth > bestDepth) { bestDepth = depth; bestB = b; }
+  // Buscar la cintura del tobillo entre el pie y la pierna. Método principal: localizar la
+  // meseta de la pierna (tramo ancho al final) y buscar el mínimo del perfil justo antes
+  // (el tobillo). Es estable frente a las arrugas del calcetín (máximos/mínimos de ±1 cm
+  // en el antepié y el talón) que hacían saltar la cintura al arco o a la pierna.
+  const binMm = binPx / S;
+  const bLeg0 = Math.floor(nb * 0.55);
+  let bLeg = -1, wLeg = 0;
+  for (let b = bLeg0; b < nb; b++) if (was[b] > wLeg) { wLeg = was[b]; bLeg = b; }
+  let bestB = -1;
+  if (bLeg > 0 && wLeg > 0) {
+    // Inicio de la meseta de la pierna: hacia atrás desde su máximo mientras siga siendo ancha.
+    let bStart = bLeg;
+    while (bStart > 0 && was[bStart - 1] >= 0.80 * wLeg && was[bStart - 1] < wLeg) bStart--;
+    // El pie: máximo en la zona anterior a la pierna.
+    const bFootEnd = Math.max(0, bStart - Math.round(40 / binMm));
+    let wFootPeak = 0;
+    for (let b = 0; b <= bFootEnd; b++) if (was[b] > wFootPeak) wFootPeak = was[b];
+    // Tobillo: último mínimo local del perfil justo antes de la meseta de la pierna (no el
+    // mínimo global de una ventana: el arco o los pliegues del calcetín también son mínimos
+    // y pueden ser algo más profundos).
+    const bA = Math.max(0, bStart - Math.round(60 / binMm));
+    let bMin = -1;
+    for (let b = bStart - 1; b >= bA + 1; b--) {
+      if (was[b] <= was[b - 1] + 0.05 && was[b] <= was[b + 1] + 0.05) { bMin = b; break; }
+    }
+    if (bMin < 0) {
+      // sin mínimo local claro: usar el mínimo de la ventana
+      let wMin = Infinity;
+      for (let b = bA; b <= bStart; b++) if (was[b] < wMin) { wMin = was[b]; bMin = b; }
+    }
+    const wMin = bMin >= 0 ? was[bMin] : Infinity;
+    if (bMin >= 0 && wFootPeak > 0
+      && wMin <= 0.90 * Math.min(wFootPeak, wLeg)
+      && wLeg >= wMin * 1.10
+      && wFootPeak >= wMin * 1.05) {
+      bestB = bMin;
+    }
+  }
+  // Respaldo: pierna más estrecha que el pie (tobillo fino). Mínimo local tras el 55 % con
+  // una pierna ancha detrás (mismo criterio que antes).
+  if (bestB < 0 && bLeg > 0) {
+    let bestDepth = 0;
+    const startB = Math.max(bPeak + Math.floor(nb * 0.12), bLeg0);
+    for (let b = startB; b <= nb - 3; b++) {
+      if (ws[b] > wPeak * 0.86) continue;
+      const isMin = ws[b] <= ws[b - 1] + 0.5 && ws[b] <= ws[b + 1] + 0.5;
+      if (!isMin) continue;
+      let wFar = 0;
+      for (let k = b + 1; k < nb; k++) if (ws[k] > wFar) wFar = ws[k];
+      const farLen = (nb - 1 - b) * binPx;
+      if (farLen < 12 * S) continue; // la pierna debe sobresalir al menos 12 mm
+      if (wFar < wPeak * 0.55) continue; // tras la cintura debe haber pierna ancha
+      if (ws[b] > 0.86 * Math.min(wPeak, wFar)) continue;
+      const depth = Math.min(wPeak, wFar) - ws[b];
+      if (depth > bestDepth) { bestDepth = depth; bestB = b; }
+    }
   }
   if (bestB < 0) return null;
   // Longitud del pie: de la punta a la cintura + 20 mm de talón (el talón sobresale por

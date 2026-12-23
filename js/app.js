@@ -142,7 +142,7 @@ function syncReferenceUI() {
   els.camGuide.classList.toggle('guide--small', state.useCard);
   els.camGuide.style.aspectRatio = `${ref.widthMm} / ${ref.heightMm}`;
   els.camHint.textContent = state.useCard
-    ? 'Encuadra el DNI y el pie: se marcan en directo'
+    ? 'Encuadra el DNI junto al pie (cuanto más cerca, mejor)'
     : (state.beside ? `Encuadra el folio ${ref.name} y el pie juntos` : `Coloca el folio ${ref.name} vertical dentro de la guía`);
   els.measureBackLabel.textContent = state.useCard ? 'Ajustar tarjeta' : 'Ajustar folio';
   els.rotatePaperLabel.textContent = state.useCard ? 'Girar 90°' : 'Girar folio 90°';
@@ -411,6 +411,7 @@ function stopLiveDetect() {
   cam.liveOn = false;
   cam.liveFoot = null;
   cam.liveFootAt = 0;
+  cam.liveFootHist = [];
   setLiveDetection(null);
 }
 
@@ -447,16 +448,17 @@ function liveDetectTick() {
       const res = detectCardFromPixels(data, pw, ph, CARD_REF.heightMm / CARD_REF.widthMm, { live: true });
       if (res.found && res.confidence === 'alta') {
         norm = res.corners.map(([x, y]) => [(x + 0.5) / pw, (y + 0.5) / ph]);
-        // Detección del pie en directo (cada ~220 ms para no cargar la vista previa): se
-        // calibra con la tarjeta, se rectifica una ortofoto reducida y se mide el pie con
-        // el mismo segmentador invariante a sombras; el contorno se dibuja sobre el vídeo.
+        // Detección del pie en directo (cada ~500 ms): se calibra con la tarjeta, se
+        // rectifica la foto entera (ventana amplia y resolución suficiente para que el
+        // perfil de anchos recorte pierna/tobillo) y se mide el pie con el mismo
+        // segmentador invariante a sombras; el contorno se dibuja sobre el vídeo.
         const now = performance.now();
-        if (!cam.liveFootAt || now - cam.liveFootAt > 220) {
+        if (!cam.liveFootAt || now - cam.liveFootAt > 500) {
           cam.liveFootAt = now;
           foot = null;
           try {
             const cal = computeCalibration(res.corners, CARD_REF, {
-              mode: 'card', imgW: pw, imgH: ph, S: 0.9, minS: 0.7, maxPx: 350000, pad: 300, minLong: 0,
+              mode: 'card', imgW: pw, imgH: ph, S: 1.25, minS: 1.25, maxPx: 900000, pad: 650, minLong: 0,
             });
             const rect = rectify({ data, width: pw, height: ph }, cal);
             const m = measureFloorFoot(rect, cal);
@@ -465,16 +467,28 @@ function liveDetectTick() {
                 const [ix, iy] = applyH(cal.H, p[0], p[1]);
                 return [(ix + 0.5) / pw, (iy + 0.5) / ph];
               };
+              // Mediana de las últimas 5 pasadas: el cuadro de la tarjeta tiembla ±1 px y
+              // con el DNI lejos del pie eso mueve la escala varios mm; la mediana estabiliza
+              // el número sin retrasar apenas la vista previa.
+              const hist = cam.liveFootHist;
+              hist.push(m.lengthCm);
+              if (hist.length > 5) hist.shift();
+              const sorted = hist.slice().sort((a, b) => a - b);
+              const med = sorted[(sorted.length - 1) >> 1];
               foot = {
                 contour: m.contour.map(toNorm),
                 heel: toNorm([m.heel.x, m.heel.y]),
                 toe: toNorm([m.toe.x, m.toe.y]),
-                lengthCm: m.lengthCm,
+                lengthCm: med,
                 confidence: m.confidence,
                 trimmed: !!m.trimmed,
+                at: now,
               };
             }
           } catch { foot = null; }
+          // Si esta pasada falla (p. ej. una esquina de la tarjeta saltó), mantener la
+          // última detección 1,2 s para que el contorno no parpadee.
+          if (!foot && cam.liveFoot && now - (cam.liveFoot.at || 0) < 1200) foot = cam.liveFoot;
         } else {
           foot = cam.liveFoot || null;
         }
@@ -491,6 +505,7 @@ function setLiveDetection(norm, foot = null) {
   const was = !!cam.liveNorm;
   cam.liveNorm = norm;
   cam.liveFoot = norm ? foot : null;
+  if (!norm) cam.liveFootHist = [];
   const on = !!norm;
   if (was !== on) {
     els.camStatus.hidden = !on;
