@@ -524,6 +524,8 @@ h1, h2, h3, p, ol, ul, figure { margin-top: 0; }
   white-space: nowrap;
 }
 .result-cm .unit { font-family: var(--font); font-size: 13px; font-weight: 600; letter-spacing: 0; color: var(--muted); }
+.result-unc { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.result-unc[hidden] { display: none; }
 .result-divider { width: 1px; background: var(--line); }
 .result-size { position: relative; z-index: 1; }
 .result-eu {

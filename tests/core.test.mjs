@@ -5,7 +5,7 @@ import {
   detectQuadFromPixels, refineQuad, computeCalibration, rectify, measureFoot,
   defaultMarkers, distanceCm, PAPER_PRESETS, CARD_REF, defaultQuadFor,
   detectCardFromPixels, refineQuadGradient, refineCardQuad, measureFloorFoot, chooseCardCandidate,
-  cardOrientationInfo,
+  cardOrientationInfo, lengthUncertaintyCm,
 } from '../js/vision.js';
 import { homography, applyH, dist } from '../js/geometry.js';
 import { sizeForLength, formatCm, guideRanges, SIZE_GUIDE } from '../js/sizes.js';
@@ -489,6 +489,25 @@ function detectCardInImage(img, opts = {}) {
     check(`tilt 55° yaw ${yaw}: orientación correcta`, info.rotated === (yaw === 90) && info.confident, `rotated=${info.rotated} ratio=${info.ratio.toFixed(2)}`);
     check(`tilt 55° yaw ${yaw}: pie ~26,6 cm`, m.ok && Math.abs(m.lengthCm - 26.6) < 0.6, m.ok ? `${m.lengthCm.toFixed(2)} cm` : JSON.stringify(m));
   }
+}
+
+// ── Incertidumbre de la medida ──
+{
+  console.log('Incertidumbre de la medida');
+  const measure = (opts, paper, mode) => {
+    const img = renderRealisticScene({ imgW: 1600, imgH: 1200, ...opts });
+    const cal = computeCalibration(img.corners, paper, { mode, imgW: img.width, imgH: img.height });
+    const m = measureFloorFoot(rectify(img, cal), cal);
+    const mk = m.ok ? m : defaultMarkers(cal);
+    return { cal, m, u: lengthUncertaintyCm(cal, mk.heel, mk.toe) };
+  };
+  // Mismo pie y misma tarjeta: junto (12 mm) vs lejos (al otro lado del encuadre).
+  const near = measure({ cardStyle: 'dni', floor: 'wood', tilt: 15, foot: { len: 265, angleDeg: 5, gap: 12 } }, CARD_REF, 'card');
+  const far = measure({ cardStyle: 'dni', floor: 'wood', tilt: 18, height: 900, lookAt: [150, 45], footCenter: [54 + 150 + 45, 62], foot: { len: 266, angleDeg: 82, gap: 0 } }, CARD_REF, 'card');
+  const a4 = measure({ cardStyle: 'paper', paper: PAPER, floor: 'wood', tilt: 15, foot: { len: 265, angleDeg: 5, gap: 12 } }, PAPER, 'beside');
+  check('σ DNI junto ~0,1–0,8 cm', near.m.ok && near.u.sigmaCm > 0.1 && near.u.sigmaCm < 0.8, `${near.u.sigmaCm.toFixed(2)} cm`);
+  check('σ DNI lejos > 1 cm', far.m.ok && far.u.sigmaCm > 1, `${far.u.sigmaCm.toFixed(2)} cm`);
+  check('σ folio A4 < 0,3 cm', a4.m.ok && a4.u.sigmaCm < 0.3, `${a4.u.sigmaCm.toFixed(2)} cm`);
 }
 
 // ── Guía de tallas ──

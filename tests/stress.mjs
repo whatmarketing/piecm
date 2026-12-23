@@ -59,7 +59,10 @@ export function detectCardInImage(img, opts = {}) {
 }
 
 function cornerErrors(detected, truth) {
-  return truth.map((c) => Math.min(...detected.map((d) => dist(c, d))));
+  // El renderizador sintético da las esquinas en coordenadas continuas (píxel i → i+0,5);
+  // el detector trabaja en índices de píxel (centro = índice). Se suma 0,5 a las
+  // detectadas para comparar en el mismo sistema.
+  return truth.map((c) => Math.min(...detected.map((d) => dist(c, [d[0] + 0.5, d[1] + 0.5]))));
 }
 
 export function runScene(scene, opts = {}) {

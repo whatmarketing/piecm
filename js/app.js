@@ -1,7 +1,7 @@
 // PieCm — controlador de la interfaz: cámara, ajuste de esquinas, medición y guía de tallas.
 import {
   PAPER_PRESETS, CARD_REF, detectPaperQuad, detectCardQuad, detectCardFromPixels, defaultQuadFor,
-  computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm,
+  computeCalibration, rectify, measureFoot, measureFloorFoot, defaultMarkers, distanceCm, lengthUncertaintyCm,
   chooseCardCandidate, cardOrientationInfo,
 } from './vision.js';
 import { orderQuad, isConvexQuad, polygonArea, dist, applyH } from './geometry.js';
@@ -31,6 +31,7 @@ const els = {
   btnMeasureBack: $('btnMeasureBack'), measureTitle: $('measureTitle'), resCm: $('resCm'),
   resSize: $('resSize'), resRange: $('resRange'), resConfidence: $('resConfidence'),
   resConfidenceText: $('resConfidenceText'), resPreset: $('resPreset'), measureBanner: $('measureBanner'),
+  resUnc: $('resUnc'), precisionNote: $('precisionNote'),
   measureWrap: $('measureWrap'), measureCanvas: $('measureCanvas'),
   handleHeel: $('handleHeel'), handleToe: $('handleToe'),
   btnRotatePaper: $('btnRotatePaper'), btnRestart: $('btnRestart'), btnStraight: $('btnStraight'),
@@ -1147,6 +1148,32 @@ function updateReadout({ scroll = false } = {}) {
   els.resPreset.textContent = referenceLabel();
   els.resPreset.title = reference().note;
 
+  // Incertidumbre de la medida: propagación de ±0,7 px por esquina de la referencia a
+  // través de la homografía (crece con la distancia del pie a la referencia).
+  let unc = null;
+  try { unc = lengthUncertaintyCm(state.cal, state.markers.heel, state.markers.toe); } catch { unc = null; }
+  const sigma = unc ? unc.sigmaCm : 0;
+  if (sigma > 0) {
+    els.resUnc.hidden = false;
+    els.resUnc.textContent = `± ${formatCm(Math.max(0.1, sigma))} cm`;
+    els.resUnc.title = 'Precisión estimada de la medida (1σ) según la perspectiva de la foto';
+  } else {
+    els.resUnc.hidden = true;
+  }
+  if (sigma > 2.5) {
+    showBanner(
+      els.precisionNote,
+      `<strong>Medida poco fiable (± ${formatCm(sigma)} cm).</strong> El DNI está muy lejos del pie o la foto está muy escorzada. Acerca el DNI al pie o usa un <strong>folio A4</strong> (precisión ± 0,1–0,2 cm) y repite la foto.`,
+    );
+  } else if (sigma > 0.7) {
+    showBanner(
+      els.precisionNote,
+      `<strong>Precisión ± ${formatCm(sigma)} cm.</strong> El DNI está lejos del pie: acércalo o usa un <strong>folio A4</strong> (precisión ± 0,1–0,2 cm).`,
+    );
+  } else {
+    showBanner(els.precisionNote, '');
+  }
+
   els.resConfidence.classList.remove('is-medium', 'is-manual');
   if (state.manual || !state.measure) {
     els.resConfidence.classList.add('is-manual');
@@ -1234,10 +1261,10 @@ function applyCalibration(rotate, { keepMarkers = false } = {}) {
   };
   const scoreOf = (mm) => (mm.ok ? (mm.confidence === 'alta' ? 2 : 1) + (mm.score || 0) : -1);
   let cal, rect, m;
+  const aspect = Math.max(ref.widthMm, ref.heightMm) / Math.min(ref.widthMm, ref.heightMm);
   if (rotate === undefined) {
     // Orientación geométrica (perspectiva incluida). Si es dudosa o el pie no se mide con
     // ella, se prueba la otra orientación y se elige la que da una medición válida/mejor.
-    const aspect = Math.max(ref.widthMm, ref.heightMm) / Math.min(ref.widthMm, ref.heightMm);
     const info = cardOrientationInfo(orderQuad(state.corners), state.source.w, state.source.h, aspect);
     cal = computeCalibration(state.corners, ref, { ...opts, rotate: info.rotated });
     ({ rect, m } = measureWith(cal));

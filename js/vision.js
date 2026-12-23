@@ -1479,13 +1479,17 @@ export function refineQuadGradient(srcData, corners, band, opts = {}) {
   };
   const cx = (corners[0][0] + corners[1][0] + corners[2][0] + corners[3][0]) / 4;
   const cy = (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4;
-  const stepS = 0.5;
+  // En las pasadas finas (banda <= 3 px) se muestrea a 0,25 px para localizar el borde
+  // con más resolución; la ventana derivada se fija en píxeles (~±0,5..±2,5 px).
+  const stepS = band <= 3 ? 0.25 : 0.5;
   const half = Math.max(4, Math.round(band / stepS));
   const ns = 2 * half + 1;
   const prof = new Float32Array(ns * 3);
   const str = new Float32Array(ns);
-  const D2 = Math.min(5, Math.max(2, half - 1));
-  const D1 = Math.max(1, D2 - 3);
+  const D2px = Math.min(2.5, Math.max(1.5, band * 0.75));
+  const D1px = Math.max(0.5, D2px - 1.5);
+  const D2 = Math.min(half - 1, Math.max(2, Math.round(D2px / stepS)));
+  const D1 = Math.max(1, Math.round(D1px / stepS));
   const win = D2 - D1 + 1;
   let seed = 2463534242;
   const rnd = () => {
@@ -1533,13 +1537,21 @@ export function refineQuadGradient(srcData, corners, band, opts = {}) {
         if (v > maxS) maxS = v;
       }
       if (maxS < 6) continue;
-      const thr = Math.max(8, maxS * 0.09);
-      // Se elige el pico fuerte MÁS EXTERIOR de la muestra (el borde de la tarjeta es lo
-      // primero que aparece al entrar desde fuera; el texto/MRZ/foto quedan por dentro).
+      // El borde de la tarjeta es lo primero que aparece al entrar desde fuera; el
+      // texto/MRZ/foto quedan por dentro. Con `peakThr` se exige un pico exterior más
+      // fuerte (0.35·máx) antes de aceptar uno débil (p. ej. un filo de impresión).
       let pk = -1;
+      const thr = Math.max(8, maxS * (opts.peakThr !== undefined ? opts.peakThr : 0.09));
       for (let k = D2 + 1; k < ns - D2 - 1; k++) {
         const v = str[k];
         if (v >= thr && v >= str[k - 1] && v > str[k + 1]) { pk = k; break; }
+      }
+      if (pk < 0 && opts.peakThr !== undefined) {
+        const thr2 = Math.max(8, maxS * 0.09);
+        for (let k = D2 + 1; k < ns - D2 - 1; k++) {
+          const v = str[k];
+          if (v >= thr2 && v >= str[k - 1] && v > str[k + 1]) { pk = k; break; }
+        }
       }
       if (pk < 0) continue;
       const peak = str[pk];
@@ -1956,6 +1968,58 @@ export function cardOrientationInfo(corners, imgW, imgH, refAspect = 85.6 / 54) 
   const expected = refAspect >= 1 ? refAspect : 1 / refAspect;
   const confident = Math.abs(Math.log(r / expected)) < 0.12;
   return { rotated: L1 > L2, ratio, f, solved, confident };
+}
+
+/**
+ * Incertidumbre (1σ, en cm) de la longitud medida entre dos marcadores de la ortofoto,
+ * propagando un error de `sigmaPx` px en las esquinas de la referencia (Monte Carlo
+ * determinista sobre la homografía). La escala métrica (cm) es exacta; lo que varía es
+ * cuánto amplifica un error de esquina la perspectiva según lo lejos que esté el pie de
+ * la referencia: con el DNI pegado al pie es pequeña; con el DNI a 25 cm puede valer una
+ * talla. `sigmaPx` es el error radial típico de cada esquina (≈0,7 px en foto real).
+ */
+export function lengthUncertaintyCm(cal, heelPx, toePx, sigmaPx = 0.7) {
+  const W = cal.paperW, H = cal.paperH;
+  const c = cal.paperQuad;
+  const imgPts = cal.rotated ? [c[0], c[3], c[2], c[1]] : c;
+  const rectPts = [[0, 0], [W, 0], [W, H], [0, H]];
+  const toMm = homography(imgPts, rectPts);
+  const imgHeel = applyH(cal.H, heelPx.x, heelPx.y);
+  const imgToe = applyH(cal.H, toePx.x, toePx.y);
+  const lenOf = (M) => {
+    const a = applyH(M, imgHeel[0], imgHeel[1]);
+    const b = applyH(M, imgToe[0], imgToe[1]);
+    if (!isFinite(a[0]) || !isFinite(b[0])) return NaN;
+    return Math.hypot(a[0] - b[0], a[1] - b[1]) / 10;
+  };
+  const base = lenOf(toMm);
+  if (!isFinite(base) || base <= 0) return { sigmaCm: 0, lengthCm: 0 };
+  let seed = 0x9e3779b9 >>> 0;
+  const rnd = () => {
+    seed ^= seed << 13; seed >>>= 0;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5; seed >>>= 0;
+    return seed / 4294967296;
+  };
+  // Suma de 4 uniformes (media 0) normalizada a σ = s, para un error gaussiano aprox.
+  const g = (s) => (rnd() + rnd() + rnd() + rnd() - 2) * 1.732 * s;
+  const N = 24;
+  const sig = sigmaPx * 0.7071; // por eje; el error radial queda en sigmaPx
+  let sum = 0, sum2 = 0, cnt = 0;
+  for (let it = 0; it < N; it++) {
+    const pc = c.map((p) => [p[0] + g(sig), p[1] + g(sig)]);
+    const ip = cal.rotated ? [pc[0], pc[3], pc[2], pc[1]] : pc;
+    let M;
+    try { M = homography(ip, rectPts); } catch { continue; }
+    const L = lenOf(M);
+    if (!isFinite(L)) continue;
+    const d = L - base;
+    sum += d; sum2 += d * d; cnt++;
+  }
+  if (cnt < 2) return { sigmaCm: 0, lengthCm: base };
+  const mean = sum / cnt;
+  const sd = Math.sqrt(Math.max(0, sum2 / cnt - mean * mean));
+  return { sigmaCm: sd, lengthCm: base };
 }
 
 export function cardOrientation(corners, imgW, imgH) {

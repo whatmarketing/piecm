@@ -1,5 +1,5 @@
 // PieCm — service worker: caché de la app para funcionar sin conexión.
-const CACHE = 'piecm-v13';
+const CACHE = 'piecm-v14';
 const ASSETS = [
   './',
   './index.html',
